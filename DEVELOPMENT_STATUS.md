@@ -8,6 +8,8 @@ The regression cycle passed 37/37 tests, 27/27 operation evaluations and 2/2 das
 
 To resume, check out `codex/windows-dashboard`, run `npm install`, `npm run build` and `npm run test:dashboard`, then start with `npm run dev`. The remaining external verification is a real hotel connection and an authorized practice session.
 
+The handoff records both official practice scorecards and known failures in EVALS.md and the supplied assessment and API contract in PROJECT_CONTEXT.md. The committed environment template leaves both credentials blank and specifies a 1,000 ms poll interval and a four-request-per-second budget. Configure fresh keys separately in the local server's ignored `.env` or the hosted server's secrets store. No official assessment session is required to build or test the checkout.
+
 The evaluation runner initially passed 14/27. It advanced the simulator while the engine was in an in-flight startup cycle, and its Gemini double returned values that did not match the service contract. The runner now awaits every explicitly stepped cycle and uses production fallback behavior through a test interaction override. The client limiter and simulator share the virtual wall clock.
 
 Assignments now require the candidate to appear in fresh live inventory and require occupancy readback before reporting success. Uncertain automatic writes reconcile against room occupancy instead of stale booking reports. Pending notice reservations apply to manual room assignment. Notice feasibility considers existing staff commitments, repair state survives room responses without repair fields, and an ambiguous notice remains open. Manual and automatic replies share the same duplicate guard.

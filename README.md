@@ -4,6 +4,18 @@ HotelOps is a full-stack autonomous operations agent and enterprise control cent
 
 It connects exclusively to the real API (`https://ai-interview.azzurrohotels.com/api/hotel/v1`) and runs cleanly both inside **Google AI Studio** and locally on **Windows** (with or without opening the browser).
 
+## Resume development in Codex
+
+Open [rajeyo316/HotelOps](https://github.com/rajeyo316/HotelOps) in Codex and select the branch `codex/windows-dashboard` from [PR #1](https://github.com/rajeyo316/HotelOps/pull/1). For a new local checkout, run:
+
+```powershell
+git clone --branch codex/windows-dashboard https://github.com/rajeyo316/HotelOps.git
+cd HotelOps
+npm install
+```
+
+Read [AGENTS.md](AGENTS.md), [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for the assessment rules and hotel API contract, [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for the checkpoint and outstanding work, and [EVALS.md](EVALS.md) for the official practice scores and local verification. Keep secrets in the local server environment or AI Studio Secrets. For local setup, copy `.env.example` to an ignored `.env` if one does not already exist.
+
 ---
 
 ## Features & Scoring Priority Alignment
@@ -77,6 +89,7 @@ It connects exclusively to the real API (`https://ai-interview.azzurrohotels.com
    npm run eval
    npm run lint
    npm run build
+   npm run test:dashboard
    ```
    See [EVALS.md](EVALS.md) for the simulator profiles, reported results and official practice evidence.
 

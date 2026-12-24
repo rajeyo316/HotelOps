@@ -4,6 +4,8 @@ dist/
 coverage/
 .DS_Store
 *.log
+*.log.*
+logs/
 .env*
 !.env.example
 .hotelops-state*.json
