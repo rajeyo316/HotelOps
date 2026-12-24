@@ -10,6 +10,45 @@ import { HotelApiClient } from '../server/hotelApiClient.ts';
 
 const worker = fileURLToPath(new URL('./fixtures/mutation-worker.ts', import.meta.url));
 
+test('Rate gate rechecks the dispatch deadline after an early timer wake-up', async () => {
+  let virtualTime = 1000;
+  const sent: number[] = [];
+  const api = new HotelApiClient({
+    baseUrl: 'http://127.0.0.1:18083', apiKey: 'fixture-only', maxRps: 4,
+    clock: {
+      now: () => virtualTime,
+      sleep: async (ms) => { virtualTime += Math.max(1, ms - 2); },
+    },
+    fetchImpl: async () => {
+      sent.push(virtualTime);
+      return Response.json({ hotel_time: '10:00' });
+    },
+  });
+  await Promise.all(Array.from({ length: 6 }, () => api.getStatus()));
+  assert.ok(sent.slice(1).every((at, index) => at - sent[index] >= 250));
+});
+
+test('Real-clock journaled writes respect four HTTP dispatches per rolling second', { timeout: 20_000 }, async (t) => {
+  const tmp = await mkdtemp(join(tmpdir(), 'hotelops-rate-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const sent: number[] = [];
+  const api = new HotelApiClient({
+    baseUrl: 'http://127.0.0.1:18083', apiKey: 'fixture-only', maxRps: 4,
+    mutationJournalPath: join(tmp, '.hotelops-mutations.jsonl'),
+    fetchImpl: async () => {
+      sent.push(Date.now());
+      return Response.json({ hotel_time: '10:00' });
+    },
+  });
+  await Promise.all(Array.from({ length: 25 }, (_, i) => api.replyMessage({
+    message_id: `M${i}`, text: 'Fixture', topics: ['question'], escalate: false,
+  })));
+  assert.equal(sent.length, 25);
+  const peak = Math.max(...sent.map((at, index) => sent.slice(0, index + 1).filter((time) => time > at - 1000).length));
+  assert.ok(peak <= 4, `observed ${peak} actual dispatches within one second`);
+  t.diagnostic(`peak ${peak}/sec across ${sent.length} journaled writes`);
+});
+
 function launch(base: string, journal: string, operation: string, session = 'practice-a') {
   const child = spawn(process.execPath, ['--import', 'tsx', worker, base, journal, session, operation], {
     stdio: ['ignore', 'pipe', 'pipe'],

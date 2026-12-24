@@ -167,7 +167,7 @@ export class HotelApiClient {
   private lastObservedHotelTime: string | null = null;
 
   private queueChain: Promise<void> = Promise.resolve();
-  private lastDispatchMs = 0;
+  private lastDispatchMs = -Infinity;
   private totalRequests = 0;
   private totalErrors = 0;
   private writesClosed = false;
@@ -186,7 +186,7 @@ export class HotelApiClient {
     this.timeoutMs = options.timeoutMs ?? 10000;
     this.maxGetRetries = options.maxGetRetries ?? 2;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.clock = options.clock ?? { now: Date.now, sleep };
+    this.clock = options.clock ?? { now: () => performance.now(), sleep };
     this.onRequest = options.onRequest;
     if (options.mutationJournalPath) this.mutationJournal = new MutationJournal(options.mutationJournalPath);
   }
@@ -278,7 +278,7 @@ export class HotelApiClient {
   }
 
   /**
-   * Serializes outbound HTTP calls and enforces minimum spacing between requests.
+   * Serializes outbound operations, including local mutation journal claims.
    */
   private async schedule<T>(fn: () => Promise<T>): Promise<T> {
     let release!: () => void;
@@ -289,11 +289,6 @@ export class HotelApiClient {
 
     await prev;
     try {
-      const elapsed = this.clock.now() - this.lastDispatchMs;
-      if (elapsed < this.minIntervalMs) {
-        await this.clock.sleep(this.minIntervalMs - elapsed);
-      }
-      this.lastDispatchMs = this.clock.now();
       return await fn();
     } finally {
       release();
@@ -352,6 +347,13 @@ export class HotelApiClient {
 
           let response: Response;
           try {
+            // Pace the actual HTTP dispatch. Journal work can delay an earlier write,
+            // and timers can wake before the target boundary.
+            const earliest = this.lastDispatchMs + this.minIntervalMs + 1;
+            for (let remaining = earliest - this.clock.now(); remaining > 0; remaining = earliest - this.clock.now()) {
+              await this.clock.sleep(Math.ceil(remaining));
+            }
+            this.lastDispatchMs = this.clock.now();
             response = await this.fetchImpl(url, {
               method,
               headers,

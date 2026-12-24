@@ -127,7 +127,7 @@ Stop the development server before using the production server on the same port.
 6. Run `npm start` and open [http://localhost:3000](http://localhost:3000). Confirm read-only mode, API health, and the rooms, queues, notices, performance and operator controls. Leave the production process running.
 7. Only the operator starts the official final session, then starts HotelOps operations from the dashboard. Verify the hotel clock and first event batch. Watch the safety reply, repair, arrival and notice deadlines throughout the session.
 
-For a local rollback, stop HotelOps and run `git switch --detach hotelops-practice-3-baseline`, then rebuild before launching. The tag preserves the published pre-hardening version. See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for the evidence limits.
+For a local rollback, stop HotelOps and run `git switch --detach hotelops-practice-4-baseline`, then rebuild before launching. See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for the evidence limits.
 
 ### Restarting during a session
 
