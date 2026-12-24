@@ -1,5 +1,13 @@
 # Development status
 
+## Final-assessment hardening
+
+- The published pre-change checkout is preserved by `hotelops-practice-3-baseline`. Practice 3 is owner-reported at 98/100. Original message and repair logs were unavailable, so the 17.8/20 outcome cannot be attributed to specific operations.
+- Verified defects addressed: Gemini could omit deterministic secondary topics or supply malformed fields, refund and repair drafts could imply unverified outcomes, a blocked repair at the front of the queue could stall another repair, and manual and automatic staff operations evaluated capacity separately. Repair requests now attach when the room becomes known even if reply delivery is uncertain. Timed-out repairs temporarily reserve technician capacity and are not blindly retried.
+- A write returning HTTP 410 now gates queued API writes before they reach the hotel. Background booking interpretation runs independently of the polling cycle, with stale results discarded. A single suitable room for a confirmed guest influences assignment tiebreaks and remains available if the current arrival has no viable alternative.
+- Live practice, end-to-end 30-minute wall-clock soak, and interruption/restart with in-flight writes remain unverified. The API has no documented reply readback or idempotency key. A lost reply response remains explicitly unconfirmed for operator review, and a process restart cannot recover its in-memory guard.
+- Release verification passed 42/42 tests, 29/29 Evals, 2/2 dashboard smoke tests, TypeScript and production build. The 24 seeded full days had zero recorded violations in the worst seed, with four requests per second at peak. All 128 small allocation batches matched the independent oracle.
+
 The published starting point for Codex and AI Studio is `main`. The Windows dashboard and evaluation checkpoints were developed on `codex/windows-dashboard` and tracked in [PR #1](https://github.com/rajeyo316/HotelOps/pull/1). Publishing to the default branch keeps the complete development history visible in the repository's default view.
 
 `npm run dev` serves React, Express, SSE, and Vite hot reload at [http://localhost:3000](http://localhost:3000). `npm start` explicitly serves compiled assets. Windows checks verified both launch modes started in read-only mode, the expected HTML was served, TypeScript passed, and both production bundles built. The dashboard's eight sections rendered and navigated in the browser.

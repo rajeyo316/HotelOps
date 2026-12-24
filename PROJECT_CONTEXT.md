@@ -4,6 +4,8 @@ Rajeyo Haldar's HotelOps operates the Azzurro Hotels assessment hotel through it
 
 Express and the CLI use the same operations engine and rate-limited API client. React consumes snapshots and server-sent events. Shared rules cover room capacity, availability, mandatory booking constraints, deadlines, message classifications, and escalation. Gemini runs on the server with deterministic fallbacks. The notice scheduler retains obligations and verifies room conditions as the engine observes new state.
 
+The project owner reported 98/100 on Practice 3, including 17.8/20 for messages and repairs. The published pre-hardening checkout is preserved at tag `hotelops-practice-3-baseline` (`7648ccf3a84d7e13e287971319bef9efce5621fa`). The official attempt was not independently tied to a commit by an execution log.
+
 ## CBIT assessment requirements
 
 This is the assessment brief supplied by the project owner. The portal remains authoritative for session timing and official scoring.

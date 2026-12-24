@@ -152,6 +152,7 @@ export class HotelApiClient {
   private lastDispatchMs = 0;
   private totalRequests = 0;
   private totalErrors = 0;
+  private writesClosed = false;
 
   constructor(options: HotelApiClientOptions = {}) {
     this.baseUrl = validateBaseUrl(
@@ -193,6 +194,10 @@ export class HotelApiClient {
   public resetStats(): void {
     this.totalRequests = 0;
     this.totalErrors = 0;
+  }
+
+  public setSessionWritable(writable: boolean): void {
+    this.writesClosed = !writable;
   }
 
   /**
@@ -238,6 +243,9 @@ export class HotelApiClient {
     for (let attempt = 0; attempt < attempts; attempt++) {
       try {
         const result = await this.schedule(async () => {
+          if (method === 'POST' && this.writesClosed) {
+            throw new HotelApiError({ message: 'Hotel day is over; write suppressed.', statusCode: 410, method, path });
+          }
           this.totalRequests += 1;
           const url = `${this.baseUrl}${path}`;
           const headers: Record<string, string> = {
@@ -293,6 +301,7 @@ export class HotelApiClient {
           const hotelTime = extractHotelTime(parsed);
 
           if (!response.ok) {
+            if (response.status === 410) this.writesClosed = true;
             const errDetail = extractErrorMessage(parsed, rawText, response.status);
             const sanitized = sanitizeSecret(errDetail, this.apiKey);
             const kind = classifyApiFailure(response.status, sanitized);

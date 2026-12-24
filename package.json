@@ -8,6 +8,7 @@
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.mjs",
     "start": "node dist/server.mjs --production",
     "cli": "tsx server/cli.ts",
+    "preflight": "tsx server/cli.ts --preflight",
     "test": "tsx --test tests/*.test.ts",
     "test:dashboard": "node --test tests/dashboard-smoke.mjs",
     "eval": "tsx evals/run.ts",

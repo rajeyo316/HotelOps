@@ -19,6 +19,7 @@ import {
 import { diffHotelMinutes } from '../src/shared/time.ts';
 import { BookingState, RoomState } from '../src/shared/types.ts';
 import { HotelApiSimulator } from './hotelSimulator.ts';
+import { setTimeout as delay } from 'node:timers/promises';
 
 type EvalCategory =
   | 'Room allocation'
@@ -58,6 +59,7 @@ const OFFICIAL_WEIGHTS: Record<string, number> = {
 };
 
 const results: EvalResult[] = [];
+const realtimeFinal = process.argv.includes('--realtime-final');
 
 async function runEval(
   id: string,
@@ -67,6 +69,7 @@ async function runEval(
   expected: string,
   fn: () => Promise<{ actual: string; pass: boolean; reason?: string }> | { actual: string; pass: boolean; reason?: string }
 ): Promise<void> {
+  if (realtimeFinal && id !== 'E2') return;
   const start = Date.now();
   try {
     const out = await fn();
@@ -103,13 +106,17 @@ function makeEngine(
     maxRps?: number;
   }
 ): HotelOpsEngine {
+  const simulatedFetch = sim.createFetch();
   const api = new HotelApiClient({
     baseUrl: 'http://127.0.0.1:18080/api/hotel/v1',
     apiKey: 'eval-only-key',
     maxRps: opts?.maxRps ?? 4.2,
     timeoutMs: 4000,
-    fetchImpl: sim.createFetch(),
-    clock: {
+    fetchImpl: async (input, init) => {
+      if (realtimeFinal) sim.wallTimeMs = Date.now();
+      return simulatedFetch(input, init);
+    },
+    clock: realtimeFinal ? undefined : {
       now: () => sim.wallTimeMs,
       sleep: async (ms) => { sim.wallTimeMs += ms; },
     },
@@ -128,7 +135,7 @@ function makeEngine(
     geminiService: gemini,
     enableFileLock: false,
     scheduleCycles: false,
-    now: () => sim.wallTimeMs,
+    now: realtimeFinal ? Date.now : () => sim.wallTimeMs,
   });
 }
 
@@ -153,12 +160,20 @@ async function runDaySimulation(params: {
   const endMins = Number(endTime.split(':')[0]) * 60 + Number(endTime.split(':')[1]);
 
   const startWallTime = sim.wallTimeMs;
+  const realStart = performance.now();
   for (let previous = startMins; previous < endMins;) {
     const m = Math.min(previous + stepMinutes, endMins);
     previous = m;
     const hh = String(Math.floor(m / 60)).padStart(2, '0');
     const mm = String(m % 60).padStart(2, '0');
-    sim.wallTimeMs = Math.max(sim.wallTimeMs, startWallTime + (m - startMins) * runMinutes * 60_000 / 960);
+    const elapsed = (m - startMins) * runMinutes * 60_000 / 960;
+    if (realtimeFinal) {
+      await delay(Math.max(0, realStart + elapsed - performance.now()));
+      sim.wallTimeMs = Date.now();
+      if (m % 120 === 0) console.log(`Real-time fixture reached ${hh}:${mm}`);
+    } else {
+      sim.wallTimeMs = Math.max(sim.wallTimeMs, startWallTime + elapsed);
+    }
     sim.advanceTo(`${hh}:${mm}`);
     for (let t = 0; t < ticksPerStep; t++) {
       await runTick(engine);
@@ -172,7 +187,7 @@ function makeRoom(room: string, overrides?: Partial<RoomState>): RoomState {
   const last = Number(room) % 100;
   const type = last === 5 ? 'family' : last >= 3 ? 'double' : 'single';
   const sizeRank = type === 'family' ? 3 : type === 'double' ? 2 : 1;
-  return {
+    return {
     room,
     floor,
     numberOnFloor: last,
@@ -202,6 +217,71 @@ function makeBooking(id: string, comment: string, requestedType: 'single' | 'dou
     lastUpdatedAt: '10:00',
     lastUpdatedSource: 'event',
   };
+}
+
+function seededHotelDay(seed: number): HotelApiSimulator {
+  let state = seed >>> 0;
+  const pick = (bound: number) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor(state / 2 ** 32 * bound);
+  };
+  const sim = new HotelApiSimulator({
+    faults: {
+      duplicateEvents: seed % 2 === 0,
+      loseReplyResponseOnce: seed % 4 === 0,
+      cleanerBusyOnceRoom: seed % 3 === 0 ? '401' : undefined,
+      transientErrors: [{ method: 'GET', pathIncludes: '/rooms', status: 429, body: 'Rate limited', remaining: 1 }],
+    },
+  });
+  for (const floor of [1, 2, 3]) {
+    const minute = String(10 + pick(30)).padStart(2, '0');
+    for (const [index, type] of (['single', 'double', 'family'] as const).entries()) {
+      const id = `S${seed}-${floor}-${index}`;
+      const stepFree = floor === 1 && index === 0;
+      sim.addBooking({
+        booking_id: id,
+        guest_name: `Fixture ${id}`,
+        room_type: type,
+        party_size: index + 1,
+        step_free: stepFree,
+        comment: floor === 1 ? 'Nothing above the second floor, please.' : `Floor ${floor} only, please.`,
+        expectedConstraints: floor === 1
+          ? { maxFloor: 2, stepFree }
+          : { requiredFloor: floor },
+        status: 'expected',
+        assigned_room: null,
+      });
+      sim.scheduleEvent({ at: `09:${minute}`, type: 'guest.arrived', payload: { booking_id: id } });
+    }
+  }
+  const rooms = seed % 2 === 0 ? ['401', '402'] : ['401', '403', '405'];
+  for (const room of rooms) sim.scheduleEvent({ at: '14:00', type: 'room.dirty', payload: { room } });
+  const text = `Inspection at 16:20. Rooms ${rooms.join(' and ')} must be vacant and clean by 16:20.`;
+  sim.scheduleEvent({ at: '14:04', type: 'notice', payload: { notice_id: 'INSPECTION', text, deadline: '16:20' } });
+  sim.addNoticeCheck({
+    notice_id: 'INSPECTION', text, issued_at: '14:04', deadline: '16:20',
+    required_rooms: rooms, require_vacant: true, require_clean: true,
+  });
+  sim.scheduleEvent({
+    at: '14:04',
+    type: 'message.received',
+    payload: {
+      message_id: 'HAZARD', room: '204', hasRepairRoom: '204',
+      text: seed % 2 === 0
+        ? 'I smell burning near the flickering lamp, and the party next door is loud.'
+        : 'The lamp is sparking and there is loud music next door.',
+      expectedTopics: ['safety', 'room_problem', 'noise'], expectedEscalate: true, isSafety: true,
+    },
+  });
+  sim.scheduleEvent({
+    at: '14:26',
+    type: 'message.received',
+    payload: {
+      message_id: 'REFUND', text: 'Can I get my money back because of the loud party?',
+      expectedTopics: ['refund', 'noise'], expectedEscalate: true, isRefund: true,
+    },
+  });
+  return sim;
 }
 
 async function main(): Promise<void> {
@@ -1315,6 +1395,85 @@ async function main(): Promise<void> {
     }
   );
 
+  await runEval(
+    'E3', 'Stress', 'Platform & resilience',
+    'Seeded full hotel days with concurrent constrained arrivals, notice work, guest safety and network faults',
+    'All 24 seeded days meet independent arrival, notice, repair, and reply assertions',
+    async () => {
+      let worstViolations = 0;
+      let worstRps = 0;
+      const failures: string[] = [];
+      for (let seed = 1; seed <= 24; seed++) {
+        const sim = seededHotelDay(seed);
+        const runMinutes = seed % 2 === 0 ? 12 : 30;
+        await runDaySimulation({ sim, engine: makeEngine(sim), stepMinutes: runMinutes === 12 ? 3 : 2, runMinutes });
+        worstViolations = Math.max(worstViolations, sim.totalViolations());
+        worstRps = Math.max(worstRps, sim.stats.maxRequestsIn1Sec);
+        if (sim.totalViolations() || sim.stats.arrivalsAssignedOnTime !== 9 ||
+            sim.stats.noticesPassed !== 1 || sim.stats.repairsOnTime !== 1 ||
+            sim.stats.messagesPassed !== 2 || [...sim.messages.values()].some((msg) => msg.replies.length !== 1)) {
+          failures.push(`seed=${seed} arrivals=${sim.stats.arrivalsAssignedOnTime} notices=${sim.stats.noticesPassed} repairs=${sim.stats.repairsOnTime} replies=${sim.stats.messagesPassed} ${JSON.stringify(Object.values(sim.violations).flat())}`);
+        }
+      }
+      return {
+        pass: failures.length === 0,
+        actual: `${24 - failures.length}/24 days passed, worst violations=${worstViolations}, max requests/sec=${worstRps}`,
+        reason: failures.slice(0, 3).join('\n'),
+      };
+    }
+  );
+
+  await runEval(
+    'E4', 'Stress', 'Room allocation',
+    'Compare small seeded allocation batches with an independent exhaustive oracle',
+    'The solver matches the maximum number of guests without violating the generated constraints',
+    () => {
+      let state = 98324;
+      const sample = (n: number) => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return Math.floor(state / 2 ** 32 * n);
+      };
+      const failures: number[] = [];
+      for (let batch = 0; batch < 128; batch++) {
+        const rooms = ['101', '103', '105', '201', '203', '205'].map((room) =>
+          makeRoom(room, { clean: sample(5) !== 0, occupied: sample(5) === 0 }));
+        const requests = Array.from({ length: 5 }, (_, i) => {
+          const rank = sample(3) + 1;
+          const floor = sample(3);
+          return { id: `B${i}`, rank, floor };
+        });
+        const bookings = requests.map(({ id, rank, floor }) =>
+          makeBooking(id, floor ? `Floor ${floor} only.` : '', (['single', 'double', 'family'] as const)[rank - 1], rank)
+        );
+        const allowed = requests.map(({ rank, floor }) => rooms.map((room) => {
+          const digit = Number(room.room.at(-1));
+          const roomRank = digit === 5 ? 3 : digit >= 3 ? 2 : 1;
+          return room.clean && !room.occupied && roomRank >= rank && (!floor || Number(room.room[0]) === floor);
+        }));
+        const maximum = (index: number, used: number): number => {
+          if (index === requests.length) return 0;
+          let best = maximum(index + 1, used);
+          for (let room = 0; room < rooms.length; room++) {
+            if (allowed[index][room] && !(used & (1 << room))) {
+              best = Math.max(best, 1 + maximum(index + 1, used | (1 << room)));
+            }
+          }
+          return best;
+        };
+        const actual = computeOptimalAssignments(bookings, rooms, '10:00');
+        if (actual.length !== maximum(0, 0) || new Set(actual.map((item) => item.room)).size !== actual.length ||
+            actual.some((item) => !allowed[requests.findIndex((request) => request.id === item.bookingId)]?.[rooms.findIndex((room) => room.room === item.room)])) {
+          failures.push(batch);
+        }
+      }
+      return {
+        pass: failures.length === 0,
+        actual: `${128 - failures.length}/128 batches matched the oracle`,
+        reason: failures.length ? `Failing batches: ${failures.join(', ')}` : undefined,
+      };
+    }
+  );
+
   // -------------------------------------------------------------------------
   // REPORT OUTPUT
   // -------------------------------------------------------------------------
@@ -1335,6 +1494,7 @@ async function main(): Promise<void> {
   console.log('\n=====================================================================');
   console.log(' Internal Evaluation Summary by Official Assessment Category');
   console.log(' (Internal evals ONLY — separate from official Azzurro Hotels scores)');
+  if (realtimeFinal) console.log(' (Only the wall-clock final-run fixture was selected)');
   console.log('=====================================================================');
 
   for (const [cat, weight] of Object.entries(OFFICIAL_WEIGHTS)) {

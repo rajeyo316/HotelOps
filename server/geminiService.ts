@@ -49,6 +49,7 @@ export class GeminiHotelService {
     isQuotaError: boolean;
   }) => void;
   private quotaCooldownUntilMs = 0;
+  private timeoutCooldownUntilMs = 0;
 
   constructor(options?: {
     apiKey?: string;
@@ -80,6 +81,10 @@ export class GeminiHotelService {
     return Date.now() < this.quotaCooldownUntilMs;
   }
 
+  private useFallback(): boolean {
+    return !this.isConfigured() || this.isInQuotaCooldown() || Date.now() < this.timeoutCooldownUntilMs;
+  }
+
   public getModelName(): string {
     return GEMINI_MODEL;
   }
@@ -87,13 +92,18 @@ export class GeminiHotelService {
   private handleGeminiError(operation: string, err: unknown): void {
     const msg = err instanceof Error ? err.message : String(err);
     const isQuotaError = /\b429\b|rate limit|quota|resource_exhausted/i.test(msg);
+    const timedOut = /timed?\s*out|timeout|deadline exceeded/i.test(msg);
     if (isQuotaError) {
       // Back off for 5 minutes to avoid hanging requests and spamming logs
       this.quotaCooldownUntilMs = Date.now() + 5 * 60 * 1000;
+    } else if (timedOut) {
+      this.timeoutCooldownUntilMs = Date.now() + 30_000;
     }
     this.onError?.({
       operation,
-      message: msg.slice(0, 240),
+      message: isQuotaError ? 'Gemini quota or rate limit reached'
+        : timedOut ? 'Gemini request timed out'
+          : 'Gemini request or response validation failed',
       isQuotaError,
     });
   }
@@ -101,7 +111,8 @@ export class GeminiHotelService {
   private async runStructuredJson<T>(
     systemInstruction: string,
     input: string,
-    schema: Record<string, unknown>
+    schema: Record<string, unknown>,
+    timeoutMs = this.timeoutMs
   ): Promise<T> {
     if (!this.isConfigured()) {
       throw new Error('GEMINI_API_KEY not configured');
@@ -121,12 +132,12 @@ export class GeminiHotelService {
         mime_type: 'application/json',
         schema,
       },
-    });
+    }, { timeout_ms: timeoutMs, retries: { strategy: 'none' } });
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Gemini request timed out')), this.timeoutMs);
+        timer = setTimeout(() => reject(new Error('Gemini request timed out')), timeoutMs);
       });
       const interaction = await Promise.race([call, timeoutPromise]);
       const raw = interaction.output_text?.trim();
@@ -150,7 +161,7 @@ export class GeminiHotelService {
         ? context.requestedType
         : 'single';
     const deterministic = parseBookingCommentDeterministic(comment, reqType);
-    if (!comment.trim() || !this.isConfigured() || this.isInQuotaCooldown() || isTrivialComment(comment)) {
+    if (!comment.trim() || this.useFallback() || isTrivialComment(comment)) {
       return deterministic;
     }
 
@@ -315,11 +326,11 @@ export class GeminiHotelService {
   }> {
     const det = classifyMessageDeterministic(params.text);
 
-    if (!this.isConfigured() || this.isInQuotaCooldown()) {
+    if (this.useFallback()) {
       const reply = buildDeterministicReply(det.topics, {
         guestName: params.guestName,
         room: params.room,
-        repairDispatched: params.repairDispatched || det.requiresRepair && params.repairDispatched,
+        repairDispatched: params.repairDispatched,
         repairQueued: params.repairQueued || det.requiresRepair,
       });
       return {
@@ -388,15 +399,20 @@ export class GeminiHotelService {
           `Repair queued (tech busy): ${params.repairQueued}`,
           `Guest message: "${params.text}"`,
         ].join('\n'),
-        schema
+        schema,
+        Math.min(this.timeoutMs, det.topics.includes('safety') ? 1200 : 2500)
       );
 
-      // Union deterministic safety/refund topics and enforce strict escalation rule:
-      // Escalate ONLY refund requests and potential safety risks.
-      const sanitizedTopics = sanitizeTopics([
-        ...result.topics,
-        ...det.topics.filter((t) => t === 'safety' || t === 'refund'),
-      ]);
+      if (!Array.isArray(result.topics) || !result.topics.length ||
+          result.topics.some((topic) => !ALLOWED_MESSAGE_TOPICS.includes(topic as MessageTopic)) ||
+          typeof result.requiresRepair !== 'boolean' || typeof result.replyText !== 'string' ||
+          !result.replyText.trim() || !Array.isArray(result.escalationReasons) ||
+          result.escalationReasons.some((reason) => typeof reason !== 'string') ||
+          (result.repairIssue !== undefined && typeof result.repairIssue !== 'string')) {
+        throw new Error('Gemini returned invalid guest message analysis');
+      }
+      const deterministicTopics = det.hasExplicitTopics ? det.topics : [];
+      const sanitizedTopics = sanitizeTopics([...result.topics, ...deterministicTopics]);
       const escalate = Boolean(
         sanitizedTopics.includes('safety') || sanitizedTopics.includes('refund')
       );
@@ -404,7 +420,15 @@ export class GeminiHotelService {
         ? [...new Set([...(result.escalationReasons ?? []), ...det.escalationReasons])]
         : [];
       const requiresRepair = Boolean(result.requiresRepair || det.requiresRepair);
-      const safeReply = sanitizeReplyText(result.replyText, {
+      const draft = deterministicTopics.some((topic) => !result.topics.includes(topic))
+        ? buildDeterministicReply(sanitizedTopics, {
+            guestName: params.guestName,
+            room: params.room,
+            repairDispatched: params.repairDispatched,
+            repairQueued: params.repairQueued || requiresRepair,
+          })
+        : result.replyText;
+      const safeReply = sanitizeReplyText(draft, {
         isRefundRequest: sanitizedTopics.includes('refund'),
         isSafety: sanitizedTopics.includes('safety'),
         repairDispatched: params.repairDispatched,
@@ -455,7 +479,7 @@ export class GeminiHotelService {
     bookings: BookingState[];
   }): Promise<NoticeInterpretationResult> {
     const det = interpretNoticeDeterministic(params.noticeText, params.rooms, params.bookings);
-    if (!this.isConfigured() || this.isInQuotaCooldown()) {
+    if (this.useFallback()) {
       return det;
     }
 

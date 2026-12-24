@@ -107,6 +107,7 @@ export interface SimScheduledEvent {
 
 export interface SimViolations {
   occupiedRoomAssignments: string[];
+  dirtyRoomAssignments: string[];
   downgrades: string[];
   accessibilityViolations: string[];
   mandatoryFloorViolations: string[];
@@ -126,6 +127,8 @@ export interface SimViolations {
 }
 
 export interface SimFaultOptions {
+  duplicateEvents?: boolean;
+  loseReplyResponseOnce?: boolean;
   /** Force POST /assign to return HTTP 200 without updating GET /rooms (tests readback rejection) */
   dropAssignWritesCount?: number;
   /** Transient HTTP 500 errors on specified path prefix */
@@ -158,6 +161,7 @@ export class HotelApiSimulator {
   public requestLog: Array<{ method: string; path: string; status: number; at: string }> = [];
   public violations: SimViolations = {
     occupiedRoomAssignments: [],
+    dirtyRoomAssignments: [],
     downgrades: [],
     accessibilityViolations: [],
     mandatoryFloorViolations: [],
@@ -685,7 +689,7 @@ export class HotelApiSimulator {
         const next = filtered.length > 0 ? filtered[filtered.length - 1].seq : after;
         return jsonResp(200, {
           hotel_time: this.hotelTime,
-          events: filtered.map((e) => ({
+          events: (this.faults.duplicateEvents ? filtered.flatMap((e) => [e, e]) : filtered).map((e) => ({
             event_id: e.event_id,
             seq: e.seq,
             type: e.type,
@@ -723,6 +727,7 @@ export class HotelApiSimulator {
         }
 
         if (!rm.clean || rm.cleaner_inside) {
+          this.violations.dirtyRoomAssignments.push(`Assignment attempted to unready room ${roomId} at ${this.hotelTime}`);
           return jsonResp(409, { error: `Room ${roomId} is not ready/clean` });
         }
 
@@ -960,6 +965,12 @@ export class HotelApiSimulator {
           this.stats.messagesPassed += 1;
         }
 
+        if (this.faults.loseReplyResponseOnce) {
+          this.faults.loseReplyResponseOnce = false;
+          this.recordRequest(method, path, 0);
+          throw new Error('Simulated network loss after the reply was applied');
+        }
+
         return jsonResp(200, { ok: true, message_id: messageId, hotel_time: this.hotelTime });
       }
 
@@ -971,6 +982,7 @@ export class HotelApiSimulator {
     const v = this.violations;
     return (
       v.occupiedRoomAssignments.length +
+      v.dirtyRoomAssignments.length +
       v.downgrades.length +
       v.accessibilityViolations.length +
       v.mandatoryFloorViolations.length +

@@ -103,7 +103,7 @@ Open [http://localhost:3000](http://localhost:3000). This one command runs the R
 
 - Leave the PowerShell window running. Press `Ctrl+C` there to stop the application.
 - If port 3000 is busy, set `PORT=3001` in `.env`, restart, and open [http://localhost:3001](http://localhost:3001).
-- Local runs bind to loopback by default. `HOST` can override the bind address. Hosted AI Studio and Cloud Run can use their injected `APP_URL` or `K_SERVICE` and platform `PORT`.
+- For a Windows run accessible only on the local machine, set `HOST=127.0.0.1` in `.env`. The published default is `0.0.0.0` for hosted compatibility. Hosted environments can provide their own `PORT`.
 - On launch, HotelOps connects in **read-only mode** so you can verify connectivity, `hotel_time`, and room state safely before starting.
 - When you start a practice or final run on the official assessment site, click **Start automation** in the top bar.
 - The backend engine runs independently of the browser tab — refreshing or closing the tab will not interrupt automation as long as the PowerShell window stays running.
@@ -116,6 +116,18 @@ npm start
 ```
 
 Stop the development server before using the production server on the same port.
+
+## Final assessment preflight
+
+1. Fetch the published branch and confirm `git status --short` is clean and `git log -1 --oneline` shows the intended version.
+2. Install dependencies and run `npm run lint`, `npm test`, `npm run eval`, `npm run build`, and `npm run test:dashboard`.
+3. Configure the hotel credential in an ignored `.env` or in the server environment. Gemini is optional. Use `MAX_RPS=4` and `POLL_INTERVAL_MS=1000` for the assessment profile. For Windows set `HOST=127.0.0.1`.
+4. Run `npm run preflight`. It uses only the four documented GET endpoints, reports status codes without response bodies or keys, and checks for an existing automation lock. An inactive day may prevent the room and event probes from succeeding until the operator starts the session.
+5. Stop competing processes. If a previous process crashed and left a lock, confirm that its PID is no longer an active HotelOps process before removing `.hotelops.lock` manually.
+6. Run `npm start` and open [http://localhost:3000](http://localhost:3000). Confirm read-only mode, API health, and the rooms, queues, notices, performance and operator controls. Leave the production process running.
+7. Only the operator starts the official final session, then starts HotelOps operations from the dashboard. Verify the hotel clock and first event batch. Watch the safety reply, repair, arrival and notice deadlines throughout the session.
+
+For a local rollback, stop HotelOps and run `git switch --detach hotelops-practice-3-baseline`, then rebuild before launching. The tag preserves the published pre-hardening version. See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for the evidence limits.
 
 ### Running Headless via CLI (No Browser Required)
 Read-only readiness check:

@@ -24,15 +24,26 @@ Browser checks also verified all eight dashboard sections, the Vite hot-reload c
 
 ## Official practice results supplied by the project owner
 
-| Category | Practice 1 | Practice 2 |
-| --- | ---: | ---: |
-| Room allocation | 3.3/30 | 26.7/30 |
-| Guest comments | 0/15 | 7.5/15 |
-| Cleaning | 7.7/10 | 10/10 |
-| Messages and repairs | 16.8/20 | 18.3/20 |
-| Unexpected notice | 25/25 | 0/25 |
-| **Reported total** | **53/100** | **63/100** |
+| Category | Practice 1 | Practice 2 | Practice 3 |
+| --- | ---: | ---: | ---: |
+| Room allocation | 3.3/30 | 26.7/30 | 30/30 |
+| Guest comments | 0/15 | 7.5/15 | 15/15 |
+| Cleaning | 7.7/10 | 10/10 | 10/10 |
+| Messages and repairs | 16.8/20 | 18.3/20 | 17.8/20 |
+| Unexpected notice | 25/25 | 0/25 | 25/25 |
+| **Reported total** | **53/100** | **63/100** | **98/100** |
 
 Known failures included repeated assignments to occupied rooms 301 and 204; guests leaving after 30 hotel minutes; a guest receiving a single room after requesting a bigger bed because their sister was joining; Ines Singh receiving room 203 despite requiring floor 3 or higher; Hugo Hughes receiving room 302 despite requiring floor 2 or below; and the two required rooms failing to be ready by the 16:40 notice deadline.
 
 The regression suite exercises those failure classes, readback and delayed confirmation, and constrained arrivals. The two-room 16:40 case is an analogue. The original notice, room IDs, staff state, API responses and execution logs are unavailable. Internal pass counts are separate from official scores. No new official session was started during this handoff.
+
+Practice 3 feedback supplied by the owner: “Nothing went wrong with rooms or guests.” The scoring detail and message, repair and API logs needed to attribute the 2.2-point loss were unavailable.
+
+## Final-readiness additions
+
+Final checkpoint on Windows: **42/42** unit and regression tests, **29/29** Evals, **2/2** dashboard smoke tests, TypeScript check and production build passed. No official session or credentialed probe was run. The preflight command correctly rejected missing credentials and the combination of `--preflight` and `--auto`.
+
+- **Seeded hotel days:** E3 runs seeds 1–24 across both virtual timing profiles with simultaneous constrained arrivals, multi-room inspections, safety and refund messages, staff contention, duplicate events, temporary HTTP 429, and a lost reply response after commit. Initial seeded run passed 8/24, with one avoidable arrival failure on the worst day. Confirmed bookings with a single suitable room now influence preference scoring without reserving it. The same 24 seeds then passed, with zero recorded violations and a peak of four requests per second.
+- **Allocation oracle:** E4 compares 128 seeded small batches against independent exhaustive matching and verifies room eligibility and uniqueness.
+- **Additional regressions:** mixed-topic Gemini output, invalid structured replies, explicit negation, refund and completion guardrails, concurrent staff actions, uncertain repair dispatch, and HTTP 410 while another write is queued.
+- **Wall-clock mode:** `npm run eval -- --realtime-final` runs only the isolated final-day fixture paced over 30 real minutes. Delivery verification used the accelerated profiles. The full wall-clock run was not completed for this handoff.

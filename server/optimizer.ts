@@ -22,7 +22,8 @@ export function computeOptimalAssignments(
   waitingBookings: BookingState[],
   rooms: RoomState[],
   hotelTime: string | null,
-  reservedRoomIds?: Set<string>
+  reservedRoomIds?: Set<string>,
+  confirmedBookings: readonly BookingState[] = []
 ): AllocationRecommendation[] {
   const candidates = waitingBookings.filter(
     (b) => b.status === 'arrived' && !b.assignedRoom
@@ -42,6 +43,17 @@ export function computeOptimalAssignments(
   );
   if (availableRooms.length === 0) return [];
 
+  // Prefer an alternative for current arrivals when a confirmed booking has only one
+  // suitable room. This is a score adjustment, never a reservation or a reason to wait.
+  const scarceUpcomingRooms = new Set<string>();
+  for (const booking of confirmedBookings) {
+    if (booking.status !== 'confirmed' || booking.assignedRoom) continue;
+    const untilArrival = diffHotelMinutes(hotelTime, booking.expectedArrival);
+    if (untilArrival !== null && (untilArrival < 0 || untilArrival > 120)) continue;
+    const options = availableRooms.filter((room) => evaluateRoomSuitability(booking, room).suitable);
+    if (options.length === 1) scarceUpcomingRooms.add(options[0].room);
+  }
+
   // Compute suitability matrix
   const optionsByBooking = new Map<
     string,
@@ -55,7 +67,7 @@ export function computeOptimalAssignments(
         if (!res.suitable) return null;
         return {
           room,
-          score: res.preferenceScore,
+          score: res.preferenceScore - (scarceUpcomingRooms.has(room.room) ? 40 : 0),
           upgradePenalty: res.upgradePenalty,
           notes: res.preferenceNotes,
         };

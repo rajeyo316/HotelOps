@@ -124,6 +124,9 @@ export class HotelOpsEngine extends EventEmitter {
   private executedActionKeys = new Set<string>();
   private actionCooldownUntil = new Map<string, { hotelTime?: string; wallMs: number }>();
   private assignmentMutex: Promise<void> = Promise.resolve();
+  private uncertainRepairs = new Map<string, string>();
+  private commentPrefetchInFlight = false;
+  private readonly pendingCommentAnalysis = new WeakMap<BookingState, { key: string; done: Promise<void> }>();
   private pendingRoomLocks = new Set<string>();
   private pendingBookingLocks = new Set<string>();
   private analyzedCommentHashes = new Map<string, string>(); // bookingId -> comment string
@@ -431,25 +434,24 @@ export class HotelOpsEngine extends EventEmitter {
 
         // Priority B: Active notice obligations, room reservations, notice repairs/cleans & verified relocations
         // (Runs BEFORE ordinary room allocation, maintenance, and housekeeping to protect 25/25 notice SLA)
-        await this.processPendingNotices();
+        if (this.automationMode === 'active') await this.processPendingNotices();
 
         // Priority C: Optimal constrained room allocation for waiting arrivals (30m wait deadline!)
         // (Excludes notice-reserved rooms and validates all mandatory constraints before POST /assign)
-        await this.processRoomAllocations();
+        if (this.automationMode === 'active') await this.processRoomAllocations();
 
         // Priority D: All remaining guest messages (2h SLA)
-        await this.processPendingMessages(false);
+        if (this.automationMode === 'active') await this.processPendingMessages(false);
 
         // Priority E: Ordinary broken equipment repairs (1 technician, 2h SLA — notice repairs preempted above)
-        await this.processMaintenanceQueue();
+        if (this.automationMode === 'active') await this.withAssignmentLock(() => this.processMaintenanceQueue());
 
         // Priority F: Ordinary housekeeping turnaround (2 cleaners max, 4h deadline — notice cleaning preempted above)
-        await this.processHousekeepingQueue();
+        if (this.automationMode === 'active') await this.withAssignmentLock(() => this.processHousekeepingQueue());
       }
 
-      // 5. Prefetch comment analysis for upcoming confirmed bookings in the background
-      // (never blocks waiting arrived guests from meeting their 30m deadline)
-      await this.analyzePendingBookingComments();
+      // Preparing a future arrival must not extend the polling cycle.
+      this.prefetchBookingComment();
 
       this.lastInactiveDayLogged = false;
       // Keep operational summary & report up to date
@@ -549,6 +551,7 @@ export class HotelOpsEngine extends EventEmitter {
     this.processedEventIds.clear();
     this.executedActionKeys.clear();
     this.actionCooldownUntil.clear();
+    this.uncertainRepairs.clear();
     this.pendingRoomLocks.clear();
     this.pendingBookingLocks.clear();
     this.analyzedCommentHashes.clear();
@@ -633,6 +636,8 @@ export class HotelOpsEngine extends EventEmitter {
 
     this.sessionFingerprint = nextFingerprint;
     this.dayStatus = nextStatus;
+    if (nextStatus === 'finished' || nextStatus === 'not_started') this.api.setSessionWritable(false);
+    else if (nextStatus === 'running') this.api.setSessionWritable(true);
   }
 
   private async refreshRooms(): Promise<Set<string>> {
@@ -1114,6 +1119,7 @@ export class HotelOpsEngine extends EventEmitter {
       case 'repair.finished': {
         const roomId = extractString(p, ['room', 'room_number']);
         if (roomId) {
+          this.uncertainRepairs.delete(roomId);
           const room = this.ensureRoomExists(roomId);
           room.repairing = false;
           room.needsRepair = false;
@@ -1241,14 +1247,28 @@ export class HotelOpsEngine extends EventEmitter {
   private async ensureBookingCommentAnalyzed(booking: BookingState): Promise<void> {
     if (!booking.comment.trim()) return;
     if (this.analyzedCommentHashes.get(booking.bookingId) === booking.comment) return;
+    const key = JSON.stringify([booking.comment, booking.requestedType, booking.partySize]);
+    const pending = this.pendingCommentAnalysis.get(booking);
+    if (pending?.key === key) return pending.done;
+    const done = this.analyzeCurrentBookingComment(booking, key);
+    this.pendingCommentAnalysis.set(booking, { key, done });
+    try {
+      await done;
+    } finally {
+      if (this.pendingCommentAnalysis.get(booking)?.done === done) this.pendingCommentAnalysis.delete(booking);
+    }
+  }
 
-    this.analyzedCommentHashes.set(booking.bookingId, booking.comment);
+  private async analyzeCurrentBookingComment(booking: BookingState, key: string): Promise<void> {
     const det = parseBookingCommentDeterministic(booking.comment, booking.requestedType);
     const parsed = await this.gemini.analyzeBookingComment(booking.comment, {
       requestedType: booking.requestedType,
       partySize: booking.partySize,
       availableRooms: [...this.rooms.keys()],
     });
+    if (this.bookings.get(booking.bookingId) !== booking ||
+        key !== JSON.stringify([booking.comment, booking.requestedType, booking.partySize])) return;
+    this.analyzedCommentHashes.set(booking.bookingId, booking.comment);
     // Never allow comment analysis to clear API-level step_free: true, deterministic floor bounds, or upgrade constraints
     const combined = mergeBookingRequirements(
       mergeBookingRequirements(booking.requirements, det),
@@ -1271,34 +1291,23 @@ export class HotelOpsEngine extends EventEmitter {
     );
   }
 
-  private async analyzePendingBookingComments(): Promise<void> {
-    // Prioritize waiting/arrived guests FIRST so their comments are analyzed before room assignment
-    const pending = [...this.bookings.values()]
-      .filter(
-        (b) =>
-          b.comment.trim().length > 0 &&
-          (b.status === 'arrived' || b.status === 'confirmed') &&
-          this.analyzedCommentHashes.get(b.bookingId) !== b.comment
-      )
-      .sort((a, b) => {
-        if (a.status !== b.status) return a.status === 'arrived' ? -1 : 1;
-        const remA = diffHotelMinutes(this.hotelTime, a.waitDeadline) ?? 999;
-        const remB = diffHotelMinutes(this.hotelTime, b.waitDeadline) ?? 999;
-        return remA - remB;
-      });
-
-    // Analyze all arrived guests plus up to 3 upcoming confirmed bookings per cycle
-    const arrivedPending = pending.filter((b) => b.status === 'arrived');
-    const confirmedPending = pending.filter((b) => b.status === 'confirmed').slice(0, 3);
-    for (const booking of [...arrivedPending, ...confirmedPending]) {
-      await this.ensureBookingCommentAnalyzed(booking);
-    }
+  private prefetchBookingComment(): void {
+    if (this.commentPrefetchInFlight || this.automationMode !== 'active') return;
+    const booking = [...this.bookings.values()].find((candidate) =>
+      candidate.status === 'confirmed' && candidate.comment.trim() &&
+      this.analyzedCommentHashes.get(candidate.bookingId) !== candidate.comment
+    );
+    if (!booking) return;
+    this.commentPrefetchInFlight = true;
+    void this.ensureBookingCommentAnalyzed(booking)
+      .catch(() => this.addLog('warn', 'comments', 'Background booking analysis failed. Rules remain active.'))
+      .finally(() => { this.commentPrefetchInFlight = false; });
   }
 
   private async processPendingMessages(safetyOnly = false): Promise<void> {
-    // Backfill maintenance jobs for previously replied repair messages whose room is now assigned
+    // Link repair requests as soon as their booking has a room, even when reply delivery is uncertain.
     for (const repliedMsg of this.messages.values()) {
-      if (repliedMsg.replied && repliedMsg.requiresRepair && !repliedMsg.room && repliedMsg.bookingId) {
+      if (repliedMsg.requiresRepair && !repliedMsg.room && repliedMsg.bookingId) {
         const assignedRoom = this.bookings.get(repliedMsg.bookingId)?.assignedRoom;
         if (assignedRoom) {
           repliedMsg.room = assignedRoom;
@@ -1325,6 +1334,7 @@ export class HotelOpsEngine extends EventEmitter {
       });
 
     for (const msg of pending) {
+      if (this.dayStatus === 'finished') break;
       const actionKey = `reply:${msg.messageId}`;
       if (this.executedActionKeys.has(actionKey) || this.isActionCoolingDown(actionKey)) continue;
 
@@ -1411,6 +1421,7 @@ export class HotelOpsEngine extends EventEmitter {
   }
 
   private async processMaintenanceQueue(): Promise<void> {
+    if (this.dayStatus === 'finished') return;
     this.recomputeQueues();
     const activeCount = this.getActiveRepairCount();
     if (activeCount >= WORKER_CAPACITY.REPAIR) return;
@@ -1420,7 +1431,12 @@ export class HotelOpsEngine extends EventEmitter {
       this.hotelTime,
       this.getNoticeRepairRoomIds()
     );
-    const nextJob = queue.find((j) => j.status === 'queued');
+    const nextJob = queue.find((job) => {
+      if (job.status !== 'queued') return false;
+      const room = this.rooms.get(job.room);
+      const key = `repair:${job.id}`;
+      return room && !room.repairing && !this.executedActionKeys.has(key) && !this.isActionCoolingDown(key);
+    });
     if (!nextJob) return;
 
     const room = this.rooms.get(nextJob.room);
@@ -1429,8 +1445,6 @@ export class HotelOpsEngine extends EventEmitter {
     }
 
     const actionKey = `repair:${nextJob.id}`;
-    if (this.executedActionKeys.has(actionKey) || this.isActionCoolingDown(actionKey)) return;
-
     this.executedActionKeys.add(actionKey);
     try {
       const res = await this.api.repairRoom(nextJob.room);
@@ -1517,7 +1531,8 @@ export class HotelOpsEngine extends EventEmitter {
           waiting,
           unlockedRooms,
           this.hotelTime,
-          reservedRoomIds
+          reservedRoomIds,
+          [...this.bookings.values()]
         );
         if (recommendations.length === 0) break;
 
@@ -1653,6 +1668,7 @@ export class HotelOpsEngine extends EventEmitter {
     );
 
     for (const job of sorted) {
+      if (this.dayStatus === 'finished') break;
       if (activeCount >= WORKER_CAPACITY.CLEANERS) break;
       if (job.status !== 'queued') continue;
 
@@ -2457,6 +2473,9 @@ export class HotelOpsEngine extends EventEmitter {
         return { ok: true, message: `Assigned booking ${bookingId} to room ${roomId}.` };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof HotelApiError && err.statusCode === 410) {
+          await this.handleMutationError(`assign:${bookingId}:${roomId}`, err, `Assign ${bookingId} to ${roomId}`);
+        }
         this.addLog('error', 'manual', `Manual assign failed: ${msg}`);
         this.emitSnapshot();
         return { ok: false, message: msg };
@@ -2468,6 +2487,10 @@ export class HotelOpsEngine extends EventEmitter {
   }
 
   public async manualClean(roomId: string): Promise<{ ok: boolean; message: string }> {
+    return this.withAssignmentLock(() => this.dispatchManualClean(roomId));
+  }
+
+  private async dispatchManualClean(roomId: string): Promise<{ ok: boolean; message: string }> {
     if (this.dayStatus === 'finished') {
       return { ok: false, message: 'Hotel day has finished; cleaning dispatch is disabled.' };
     }
@@ -2494,6 +2517,12 @@ export class HotelOpsEngine extends EventEmitter {
       };
     }
 
+    const job = this.ensureHousekeepingJob(roomId, room.dirtySince ?? this.hotelTime ?? '');
+    const actionKey = `clean:${roomId}:${job.dirtySince}`;
+    if (this.executedActionKeys.has(actionKey) || this.isActionCoolingDown(actionKey)) {
+      return { ok: false, message: 'Cleaning dispatch is pending, deferred or awaiting verification.' };
+    }
+    this.executedActionKeys.add(actionKey);
     try {
       const res = await this.api.cleanRoom(roomId);
       const t = res.hotelTime ?? this.hotelTime ?? '';
@@ -2501,7 +2530,6 @@ export class HotelOpsEngine extends EventEmitter {
       room.cleaning = true;
       room.cleaningStartedAt = t;
       room.cleaningExpectedFinish = addHotelMinutes(t, SLA_MINUTES.CLEANING_DURATION);
-      const job = this.ensureHousekeepingJob(roomId, room.dirtySince ?? t);
       job.status = 'in_progress';
       job.startedAt = t;
       job.expectedFinish = room.cleaningExpectedFinish;
@@ -2510,6 +2538,7 @@ export class HotelOpsEngine extends EventEmitter {
       return { ok: true, message: `Cleaner dispatched to room ${roomId}.` };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      await this.handleMutationError(actionKey, err, `Clean room ${roomId}`);
       this.addLog('error', 'manual', `Manual clean failed: ${msg}`);
       this.emitSnapshot();
       return { ok: false, message: msg };
@@ -2520,6 +2549,10 @@ export class HotelOpsEngine extends EventEmitter {
     roomId: string,
     issue = 'Manual maintenance dispatch'
   ): Promise<{ ok: boolean; message: string }> {
+    return this.withAssignmentLock(() => this.dispatchManualRepair(roomId, issue));
+  }
+
+  private async dispatchManualRepair(roomId: string, issue: string): Promise<{ ok: boolean; message: string }> {
     if (this.dayStatus === 'finished') {
       return { ok: false, message: 'Hotel day has finished; repair dispatch is disabled.' };
     }
@@ -2537,6 +2570,12 @@ export class HotelOpsEngine extends EventEmitter {
       };
     }
 
+    const job = this.ensureMaintenanceJob(roomId, issue, this.hotelTime ?? '', false);
+    const actionKey = `repair:${job.id}`;
+    if (this.executedActionKeys.has(actionKey) || this.isActionCoolingDown(actionKey)) {
+      return { ok: false, message: 'Repair dispatch is pending, deferred or awaiting verification.' };
+    }
+    this.executedActionKeys.add(actionKey);
     try {
       const res = await this.api.repairRoom(roomId);
       const t = res.hotelTime ?? this.hotelTime ?? '';
@@ -2545,7 +2584,6 @@ export class HotelOpsEngine extends EventEmitter {
       room.repairIssue = issue;
       room.repairStartedAt = t;
       room.repairExpectedFinish = addHotelMinutes(t, SLA_MINUTES.REPAIR_DURATION);
-      const job = this.ensureMaintenanceJob(roomId, issue, t, false);
       job.status = 'in_progress';
       job.startedAt = t;
       job.expectedFinish = room.repairExpectedFinish;
@@ -2556,6 +2594,7 @@ export class HotelOpsEngine extends EventEmitter {
       return { ok: true, message: `Repair technician dispatched to room ${roomId}.` };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      await this.handleMutationError(actionKey, err, `Repair room ${roomId}`);
       this.addLog('error', 'manual', `Manual repair failed: ${msg}`);
       this.emitSnapshot();
       return { ok: false, message: msg };
@@ -2576,7 +2615,7 @@ export class HotelOpsEngine extends EventEmitter {
     if (existing?.replied || this.executedActionKeys.has(actionKey) || this.isActionCoolingDown(actionKey)) {
       return { ok: false, message: 'A reply was sent, is in progress, or is awaiting reconciliation.' };
     }
-    const topics = sanitizeTopics(payload.topics);
+    const topics = sanitizeTopics([...(existing?.topics ?? []), ...payload.topics]);
     const mustEscalate = topics.includes('refund') || topics.includes('safety');
     const safeText = sanitizeReplyText(payload.text, {
       isRefundRequest: topics.includes('refund'),
@@ -2687,6 +2726,13 @@ export class HotelOpsEngine extends EventEmitter {
     const apiErr = err instanceof HotelApiError ? err : null;
     const msg = err instanceof Error ? err.message : String(err);
 
+    if (apiErr?.statusCode === 410) {
+      this.dayStatus = 'finished';
+      this.report ??= this.buildEndOfDayReport();
+      this.stopAutomation('Hotel day finished (HTTP 410).');
+      return;
+    }
+
     if (apiErr?.statusCode === 429) {
       this.scheduleActionRetry(actionKey, msg, 2000);
       return;
@@ -2699,6 +2745,15 @@ export class HotelOpsEngine extends EventEmitter {
         'api',
         `Uncertain outcome for "${label}" (${msg}). Reconciling live state before retrying.`
       );
+      if (actionKey.startsWith('repair:')) {
+        const job = this.maintenanceJobs.get(actionKey.slice('repair:'.length));
+        if (job && this.hotelTime) {
+          this.uncertainRepairs.set(job.room, addHotelMinutes(this.hotelTime, SLA_MINUTES.REPAIR_DURATION));
+        }
+      }
+      if (actionKey.startsWith('reply:') || actionKey.startsWith('repair:')) {
+        this.recordMutationIncident(actionKey, label, 'Delivery is uncertain. Check the assessment UI before retrying.');
+      }
       try {
         const verifiedRoomIds = await this.refreshRooms();
         await this.refreshBookings(false);
@@ -2924,7 +2979,12 @@ export class HotelOpsEngine extends EventEmitter {
   }
 
   private getActiveRepairCount(): number {
-    return [...this.rooms.values()].filter((r) => r.repairing).length;
+    const active = new Set([...this.rooms.values()].filter((room) => room.repairing).map((room) => room.room));
+    for (const [room, until] of this.uncertainRepairs) {
+      const remaining = diffHotelMinutes(this.hotelTime, until);
+      if (remaining === null || remaining > 0) active.add(room);
+    }
+    return active.size;
   }
 
   private updateHotelTime(candidate: string): void {
@@ -2992,34 +3052,18 @@ export class HotelOpsEngine extends EventEmitter {
       this.lockHeld = true;
       return true;
     }
+    if (this.lockHeld) return true;
     try {
-      if (fs.existsSync(this.lockFilePath)) {
-        const content = fs.readFileSync(this.lockFilePath, 'utf8');
-        const pid = Number(content.trim());
-        if (pid === process.pid) {
-          this.lockHeld = true;
-          return true;
-        }
-        // Check if process is still alive
-        try {
-          if (Number.isFinite(pid) && pid > 0) {
-            process.kill(pid, 0);
-            return false;
-          }
-        } catch {
-          // Stale lock from dead process — replace safely
-        }
-      }
-      fs.writeFileSync(this.lockFilePath, String(process.pid), { encoding: 'utf8' });
+      fs.writeFileSync(this.lockFilePath, String(process.pid), { encoding: 'utf8', flag: 'wx' });
       this.lockHeld = true;
       return true;
     } catch {
-      this.lockHeld = true;
-      return true;
+      return false;
     }
   }
 
   private releaseFileLock(): void {
+    if (!this.lockHeld) return;
     if (!this.enableFileLock || !this.lockFilePath) {
       this.lockHeld = false;
       return;

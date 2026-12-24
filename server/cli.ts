@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { existsSync } from 'node:fs';
 import { HotelOpsEngine } from './engine.ts';
 
 /**
@@ -11,6 +12,12 @@ import { HotelOpsEngine } from './engine.ts';
  */
 async function main() {
   const autoStart = process.argv.includes('--auto') || process.argv.includes('--start');
+  const preflight = process.argv.includes('--preflight');
+  if (preflight && autoStart) {
+    console.error('--preflight is read-only and cannot be combined with --auto or --start.');
+    process.exitCode = 1;
+    return;
+  }
   const engine = new HotelOpsEngine({
     enableFileLock: true,
   });
@@ -27,6 +34,22 @@ async function main() {
   if (!engine.api.isConfigured()) {
     console.error('Error: HOTEL_API_KEY is missing. Set it in your .env file and re-run.');
     process.exit(1);
+  }
+
+  if (preflight) {
+    const lockPresent = existsSync('.hotelops.lock');
+    const diagnostics = await engine.runConnectionDiagnostics();
+    for (const result of diagnostics.results) {
+      console.log(`${result.endpoint}  ${result.httpStatus ?? '—'}  ${result.status}  hotel_time=${result.hotelTime ?? '—'}`);
+    }
+    if (lockPresent) console.error('Automation lock present. Confirm the current operator process before starting another one.');
+    const blocked = lockPresent || diagnostics.results.some((result) => result.status !== 'ok' && result.status !== 'inactive_day');
+    if (diagnostics.results.some((result) => result.status === 'inactive_day')) {
+      console.log('Hotel day is inactive. Recheck room and event access once the operator has started a session.');
+    }
+    console.log(blocked ? 'Read-only preflight found a blocker.' : 'Read-only preflight completed.');
+    process.exitCode = blocked ? 1 : 0;
+    return;
   }
 
   let lastLoggedId = '';

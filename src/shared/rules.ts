@@ -713,6 +713,7 @@ export function mergeBookingRequirements(
  */
 export function classifyMessageDeterministic(text: string): {
   topics: MessageTopic[];
+  hasExplicitTopics: boolean;
   escalate: boolean;
   escalationReasons: string[];
   requiresRepair: boolean;
@@ -723,11 +724,19 @@ export function classifyMessageDeterministic(text: string): {
   const escalationReasons: string[] = [];
   let requiresRepair = false;
   let repairIssue: string | undefined;
+  const safetyText = lower
+    .replace(/\b(?:no one|nobody)\s+(?:was|is|got)\s+(?:hurt|injured)\b/g, '')
+    .replace(/\b(?:no|there (?:is|was) no)\s+(?:smoke|fire|injury|bleeding)\b/g, '')
+    .replace(/\bwhere (?:is|are) (?:the )?fire exits?\b/g, '');
+  const refundText = lower.replace(
+    /\b(?:don['’]t|do not|didn['’]t|did not)\s+(?:want|need|request|ask for)\s+(?:(?:a|the|any)\s+)?(?:refund|reimbursement|money back)\b/g,
+    ''
+  );
 
   // Safety checks (ALWAYS escalate + 30m SLA) — multilingual coverage
   if (
     /\b(smoke|fire|burning|gas smell|gas leak|alarm|sparks|sparking|electrical shock|electric shock|shocked|injury|injured|hurt|bleeding|chest pain|allergic|can't breathe|cannot breathe|unconscious|medical|ambulance|emergency|slip|slipped|stair.*slip|wet floor|fall|fell|broken glass|glass shard|sharp edge|fire exit|lock broken|can't lock|cannot lock|unsafe|intruder|threat|mold|carbon monoxide|flooding|flood|leak near outlet|exposed wire|humo|fuego|incendio|olor a quemado|herido|lesi[oó]n|emergencia|peligro|fum[eé]e|incendie|br[uû]l[eé]|rauch|feuer|notfall|verletzt|fumo|fuoco|emergenza)\b/.test(
-      lower
+      safetyText
     )
   ) {
     topics.add('safety');
@@ -737,7 +746,7 @@ export function classifyMessageDeterministic(text: string): {
   // Refund / money back checks (ALWAYS escalate, NEVER promise) — multilingual coverage
   if (
     /\b(refund|money back|want my money|get my money|give me my money|reimburse|reimbursement|full reimbursement|chargeback|compensation|free night|comp my stay|discount back|partial refund|full refund|overcharged|waive the charge|waive the bill|waive the fee|take it off my bill|credit my card|billing error|reembolso|devolver(?:\s+el)?\s+dinero|devoluci[oó]n|remboursement|erstattung|r[uü]ckerstattung|rimborso)\b/.test(
-      lower
+      refundText
     )
   ) {
     topics.add('refund');
@@ -812,7 +821,8 @@ export function classifyMessageDeterministic(text: string): {
     topics.add('question');
   }
 
-  if (topics.size === 0) {
+  const hasExplicitTopics = topics.size > 0;
+  if (!hasExplicitTopics) {
     topics.add('question');
   }
 
@@ -822,6 +832,7 @@ export function classifyMessageDeterministic(text: string): {
 
   return {
     topics: orderedTopics,
+    hasExplicitTopics,
     escalate: escalationReasons.length > 0,
     escalationReasons,
     requiresRepair,
@@ -866,12 +877,11 @@ export function sanitizeReplyText(
   }
 
   // Strip/replace accidental refund promises (English + Spanish)
-  const promiseRegex = /\b(we(?:'ve| have| will)?\s+(?:approved|issued|processed|guaranteed|given|grant(?:ed)?|send(?:ing)?)\s+(?:you\s+)?(?:a\s+|your\s+)?(?:full\s+|partial\s+)?refund|your refund is approved|you will definitely receive a refund|i promise (?:a )?refund|hemos aprobado (?:tu |su )?reembolso|reembolso aprobado|le devolveremos (?:el |su )?dinero)\b/gi;
+  const promiseRegex = /\b((?:we|i)\s+(?:will|shall|can)\s+(?:refund|reimburse)(?:\s+you)?|(?:we|i)['’]ll\s+(?:refund|reimburse)(?:\s+you)?|(?:the\s+)?manager\s+(?:has\s+)?(?:already\s+)?approved\s+(?:a\s+|your\s+)?(?:full\s+|partial\s+)?refund|we(?:'ve| have| will)?\s+(?:approved|issued|processed|guaranteed|given|grant(?:ed)?|send(?:ing)?)\s+(?:you\s+)?(?:a\s+|your\s+)?(?:full\s+|partial\s+)?refund|your refund is approved|you will (?:definitely )?receive a refund|i promise (?:a )?refund|hemos aprobado (?:tu |su )?reembolso|reembolso aprobado|le devolveremos (?:el |su )?dinero)\b/i;
   if (promiseRegex.test(clean)) {
-    clean = clean.replace(
-      promiseRegex,
-      'I have escalated your refund request to our manager for review (only a manager can approve refunds)'
-    );
+    // Drop entire affected sentences so the remaining amount or guarantee cannot read as a promise.
+    clean = clean.split(/(?<=[.!?])\s+/).filter((sentence) => !promiseRegex.test(sentence)).join(' ');
+    if (!clean) clean = 'Thank you for bringing this to our attention.';
   }
 
   if (
@@ -882,15 +892,11 @@ export function sanitizeReplyText(
       ' Because only a manager can approve refunds, I have escalated your request for their review.';
   }
 
-  if (
-    !options.repairDispatched &&
-    /\b(has been repaired|is now fixed|repair is complete|already fixed)\b/i.test(clean)
-  ) {
-    clean = clean.replace(
-      /\b(has been repaired|is now fixed|repair is complete|already fixed)\b/gi,
-      'has been logged for our maintenance team'
-    );
-  }
+  // Dispatch is not evidence of completion.
+  clean = clean.replace(
+    /\b(has been repaired|is now fixed|repair is complete|already fixed)\b/gi,
+    'has been logged for our maintenance team'
+  );
 
   return clean;
 }

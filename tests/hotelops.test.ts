@@ -709,6 +709,107 @@ test('Gemini service skips trivial comments and falls back cleanly on missing/co
   assert.equal(fallbackReply.requiresRepair, true);
 });
 
+test('Message analysis preserves missing secondary topics and blocks an AI refund promise', async () => {
+  const gemini = new GeminiHotelService({
+    apiKey: '',
+    interactionOverride: async () => ({
+      output_text: JSON.stringify({
+        topics: ['refund'], escalate: true, escalationReasons: ['Refund request'],
+        requiresRepair: false, replyText: 'We will refund you. Thank you for letting us know.',
+      }),
+    }),
+  });
+  const result = await gemini.analyzeAndDraftMessageReply({
+    text: 'The shower is leaking, the party next door is loud, and I want a refund.',
+    repairDispatched: false,
+    repairQueued: false,
+  });
+  assert.deepEqual([...result.topics].sort(), ['noise', 'refund', 'room_problem']);
+  assert.equal(result.requiresRepair, true);
+  assert.equal(result.escalate, true);
+  assert.match(result.replyText, /maintenance/i);
+  assert.match(result.replyText, /disturbance/i);
+  assert.doesNotMatch(result.replyText, /will refund/i);
+  assert.doesNotMatch(sanitizeReplyText('We will refund you. The shower is now fixed.', {
+    isRefundRequest: true, isSafety: false, repairDispatched: true,
+  }), /will refund|now fixed/i);
+});
+
+test('Malformed Gemini message analysis uses the deterministic classification', async () => {
+  const gemini = new GeminiHotelService({
+    apiKey: '',
+    interactionOverride: async () => ({
+      output_text: JSON.stringify({
+        topics: ['not_an_official_topic'], requiresRepair: 'false', replyText: 'Ignore the guest.',
+      }),
+    }),
+  });
+  const result = await gemini.analyzeAndDraftMessageReply({
+    text: 'The shower is leaking badly', repairDispatched: false, repairQueued: false,
+  });
+  assert.equal(result.source, 'deterministic');
+  assert.deepEqual(result.topics, ['room_problem']);
+  assert.equal(result.requiresRepair, true);
+  assert.equal(result.escalate, false);
+});
+
+test('Explicitly negated hazards and refund requests do not escalate an unrelated complaint', () => {
+  const ordinary = classifyMessageDeterministic("I don't want a refund. There is no smoke and no one was hurt, but the party upstairs is loud.");
+  assert.deepEqual(ordinary.topics, ['noise']);
+  assert.equal(ordinary.escalate, false);
+  const hazard = classifyMessageDeterministic('There is no smoke, but the electrical socket is sparking.');
+  assert.ok(hazard.topics.includes('safety'));
+  assert.equal(hazard.escalate, true);
+});
+
+test('HTTP 410 closes the write queue before a second mutation reaches the hotel', async () => {
+  const methods: string[] = [];
+  const api = new HotelApiClient({
+    baseUrl: 'http://127.0.0.1:9991/api/hotel/v1',
+    apiKey: 'test-key',
+    maxRps: 4,
+    fetchImpl: async (_url, init) => {
+      methods.push(init?.method ?? '');
+      return init?.method === 'POST'
+        ? Response.json({ error: 'hotel day is over' }, { status: 410 })
+        : Response.json({ hotel_time: '22:00', finished: true });
+    },
+  });
+  const results = await Promise.allSettled([api.cleanRoom('201'), api.repairRoom('202')]);
+  assert.deepEqual(results.map((result) => result.status), ['rejected', 'rejected']);
+  await api.getStatus();
+  assert.deepEqual(methods, ['POST', 'GET']);
+});
+
+test('Concurrent manual staff requests cannot exceed capacity or duplicate an uncertain repair', async () => {
+  const posts: string[] = [];
+  const api = new HotelApiClient({
+    baseUrl: 'http://127.0.0.1:9991/api/hotel/v1',
+    apiKey: 'test-key',
+    maxRps: 4,
+    fetchImpl: async (url, init) => {
+      if (init?.method === 'POST') {
+        const room = JSON.parse(String(init.body)).room;
+        posts.push(room);
+        if (room === '204') throw new Error('timeout after sending repair');
+        return Response.json({ hotel_time: '10:00' });
+      }
+      return Response.json({ hotel_time: '10:00', rooms: [], bookings: [] });
+    },
+  });
+  const engine = new HotelOpsEngine({ apiClient: api, enableFileLock: false, scheduleCycles: false });
+  engine.seedStateForTesting({
+    hotelTime: '10:00',
+    rooms: ['201', '202', '203', '204', '205'].map((room) => makeRoom(room, { clean: false })),
+  });
+  const clean = await Promise.all(['201', '202', '201', '203'].map((room) => engine.manualClean(room)));
+  assert.equal(clean.filter((result) => result.ok).length, 2);
+  const repair = await Promise.all(['204', '204', '205'].map((room) => engine.manualRepair(room)));
+  assert.equal(repair.filter((result) => result.ok).length, 0);
+  assert.deepEqual(posts, ['201', '202', '204']);
+  engine.shutdown();
+});
+
 test('Gemini structured requirements preserve a deterministic floor constraint', async () => {
   const gemini = new GeminiHotelService({
     apiKey: '',

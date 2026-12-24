@@ -7,3 +7,4 @@ Continue from the existing implementation. Fetch `origin`, start from the publis
 - Keep credentials in server environment variables or an ignored local `.env`. Leave key fields empty in `.env.example` and exclude sensitive logs. Scan tracked changes before committing.
 - Run `npm test`, `npm run eval`, `npm run lint`, `npm run build`, and `npm run test:dashboard` before handing off changes. The dashboard smoke tests require a production build. Use isolated fixtures and report simulator results separately from official scores.
 - Update DEVELOPMENT_STATUS.md and EVALS.md with the verification results and remaining work. Commit and push each meaningful verified checkpoint, then confirm the remote branch and pull request point to it.
+- Preserve the `hotelops-practice-3-baseline` tag. Use `npm run preflight` for read-only hotel checks and never enter the final session on the operator's behalf.
