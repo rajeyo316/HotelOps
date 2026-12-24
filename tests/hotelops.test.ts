@@ -735,6 +735,14 @@ test('Message analysis preserves missing secondary topics and blocks an AI refun
   }), /will refund|now fixed/i);
 });
 
+test('Reply guard blocks a passive promise to credit the guest card', () => {
+  const safe = sanitizeReplyText("Your card will be credited for last night. I understand the concern.", {
+    isRefundRequest: true, isSafety: false, repairDispatched: false,
+  });
+  assert.doesNotMatch(safe, /will be credited/i);
+  assert.match(safe, /manager/i);
+});
+
 test('Malformed Gemini message analysis uses the deterministic classification', async () => {
   const gemini = new GeminiHotelService({
     apiKey: '',
@@ -779,6 +787,27 @@ test('HTTP 410 closes the write queue before a second mutation reaches the hotel
   assert.deepEqual(results.map((result) => result.status), ['rejected', 'rejected']);
   await api.getStatus();
   assert.deepEqual(methods, ['POST', 'GET']);
+});
+
+test('An older repair completion cannot release the worker from a newer dispatch', async () => {
+  const posted: string[] = [];
+  const api = new HotelApiClient({
+    baseUrl: 'http://127.0.0.1:9991/api/hotel/v1', apiKey: 'test-key', maxRps: 4,
+    fetchImpl: async (_url, init) => {
+      posted.push(JSON.parse(String(init?.body)).room);
+      return Response.json({ hotel_time: posted.length === 1 ? '10:00' : '10:45' });
+    },
+  });
+  const engine = new HotelOpsEngine({ apiClient: api, enableFileLock: false, scheduleCycles: false });
+  engine.seedStateForTesting({ hotelTime: '10:00', rooms: ['201', '202'].map((room) => makeRoom(room)) });
+  assert.equal((await engine.manualRepair('201')).ok, true);
+  await engine.ingestEventsForTesting([{ id: 'old-event', type: 'repair.finished', hotelTime: '09:57', payload: { room: '201' } }]);
+  assert.equal(engine.getSnapshot().maintenanceQueue[0].status, 'in_progress');
+  assert.equal((await engine.manualRepair('202')).ok, false);
+  await engine.ingestEventsForTesting([{ id: 'expected-event', type: 'repair.finished', hotelTime: '10:45', payload: { room: '201' } }]);
+  assert.equal((await engine.manualRepair('202')).ok, true);
+  assert.deepEqual(posted, ['201', '202']);
+  engine.shutdown();
 });
 
 test('Concurrent manual staff requests cannot exceed capacity or duplicate an uncertain repair', async () => {

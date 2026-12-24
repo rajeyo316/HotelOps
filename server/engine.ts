@@ -118,6 +118,7 @@ export class HotelOpsEngine extends EventEmitter {
   private messages = new Map<string, MessageState>();
   private housekeepingJobs = new Map<string, HousekeepingJob>();
   private maintenanceJobs = new Map<string, MaintenanceJob>();
+  private maintenanceByMessage = new Map<string, MaintenanceJob>();
   private notices = new Map<string, NoticeState>();
 
   private processedEventIds = new Set<string>();
@@ -562,6 +563,7 @@ export class HotelOpsEngine extends EventEmitter {
     this.messages.clear();
     this.housekeepingJobs.clear();
     this.maintenanceJobs.clear();
+    this.maintenanceByMessage.clear();
     this.notices.clear();
 
     this.recentEvents = [];
@@ -1123,9 +1125,20 @@ export class HotelOpsEngine extends EventEmitter {
       case 'repair.finished': {
         const roomId = extractString(p, ['room', 'room_number']);
         if (roomId) {
+          const room = this.ensureRoomExists(roomId);
+          const openJobs = [...this.maintenanceJobs.values()].filter((job) => job.room === roomId && job.status !== 'done');
+          const earliestCompletion = room.repairExpectedFinish ??
+            this.uncertainRepairs.get(roomId) ??
+            openJobs.find((job) => job.status === 'in_progress')?.expectedFinish;
+          const predatesWork = [earliestCompletion, ...openJobs.map((job) => job.reportedAt)]
+            .some((time) => (diffHotelMinutes(time, eventTime) ?? 0) < 0);
+          if (predatesWork) {
+            summary = `Ignored stale repair completion for room ${roomId}`;
+            this.addLog('info', 'maintenance', summary);
+            break;
+          }
           this.api.reconcileStaffCompletion('repair', roomId, eventTime, SLA_MINUTES.REPAIR_DURATION);
           this.uncertainRepairs.delete(roomId);
-          const room = this.ensureRoomExists(roomId);
           room.repairing = false;
           room.needsRepair = false;
           room.outOfOrder = false;
@@ -1133,12 +1146,10 @@ export class HotelOpsEngine extends EventEmitter {
           room.repairStartedAt = undefined;
           room.repairExpectedFinish = undefined;
           room.repairDeadline = undefined;
-          for (const job of this.maintenanceJobs.values()) {
-            if (job.room === roomId && job.status !== 'done') {
-              job.status = 'done';
-              job.finishedAt = eventTime;
-              this.repairsCompleted += 1;
-            }
+          for (const job of openJobs) {
+            job.status = 'done';
+            job.finishedAt = eventTime;
+            this.repairsCompleted += 1;
           }
           this.refreshAllNoticeObligations();
           summary = `Repair finished in room ${roomId}`;
@@ -1157,7 +1168,7 @@ export class HotelOpsEngine extends EventEmitter {
           const bookingId = extractString(msgObj, ['booking_id', 'bookingId']);
           const room =
             extractString(msgObj, ['room', 'room_number']) ??
-            (bookingId ? this.bookings.get(bookingId)?.assignedRoom : undefined);
+            this.getOccupiedRoomForBooking(bookingId);
           const guestName =
             extractString(msgObj, ['guest_name', 'guestName', 'from', 'sender']) ??
             (bookingId ? this.bookings.get(bookingId)?.guestName : undefined);
@@ -1309,11 +1320,18 @@ export class HotelOpsEngine extends EventEmitter {
       .finally(() => { this.commentPrefetchInFlight = false; });
   }
 
+  private getOccupiedRoomForBooking(bookingId?: string): string | undefined {
+    if (!bookingId) return undefined;
+    const matches = [...this.rooms.values()].filter((room) =>
+      room.occupied && room.currentBookingId === bookingId);
+    return matches.length === 1 ? matches[0].room : undefined;
+  }
+
   private async processPendingMessages(safetyOnly = false): Promise<void> {
     // Link repair requests as soon as their booking has a room, even when reply delivery is uncertain.
     for (const repliedMsg of this.messages.values()) {
       if (repliedMsg.requiresRepair && !repliedMsg.room && repliedMsg.bookingId) {
-        const assignedRoom = this.bookings.get(repliedMsg.bookingId)?.assignedRoom;
+        const assignedRoom = this.getOccupiedRoomForBooking(repliedMsg.bookingId);
         if (assignedRoom) {
           repliedMsg.room = assignedRoom;
           this.ensureMaintenanceJob(
@@ -1345,7 +1363,7 @@ export class HotelOpsEngine extends EventEmitter {
 
       // Backfill room from latest booking state if omitted on message event
       if (!msg.room && msg.bookingId) {
-        msg.room = this.bookings.get(msg.bookingId)?.assignedRoom;
+        msg.room = this.getOccupiedRoomForBooking(msg.bookingId);
       }
 
       // Determine current repair state before drafting reply so we never lie/claim unconfirmed completion
@@ -1365,6 +1383,7 @@ export class HotelOpsEngine extends EventEmitter {
         hotelTime: this.hotelTime,
         repairDispatched: repairAlreadyDispatched,
         repairQueued,
+        preferDeterministic: safetyOnly && (diffHotelMinutes(this.hotelTime, msg.slaDeadline) ?? Infinity) <= 5,
         roomStatusSummary: room
           ? `occupied=${room.occupied}, clean=${room.clean}, cleaning=${room.cleaning}, repairing=${room.repairing}`
           : 'no assigned room yet',
@@ -2940,12 +2959,29 @@ export class HotelOpsEngine extends EventEmitter {
     urgent: boolean,
     sourceMessageId?: string
   ): MaintenanceJob {
+    if (sourceMessageId) {
+      const existing = this.maintenanceByMessage.get(sourceMessageId);
+      if (existing) {
+        if (urgent && existing.status !== 'done') existing.urgent = true;
+        return existing;
+      }
+    }
     // Prevent duplicate queued/in-progress repairs for the same room
     const dup = [...this.maintenanceJobs.values()].find(
       (j) => j.room === roomId && j.status !== 'done'
     );
     if (dup) {
       if (urgent) dup.urgent = true;
+      if (sourceMessageId) this.maintenanceByMessage.set(sourceMessageId, dup);
+      if ((diffHotelMinutes(dup.reportedAt, reportedAt) ?? 0) < 0) {
+        dup.reportedAt = reportedAt;
+        dup.deadline = addHotelMinutes(reportedAt, SLA_MINUTES.REPAIR_DISPATCH_DEADLINE);
+        const room = this.rooms.get(roomId);
+        if (room) {
+          room.repairReportedAt = reportedAt;
+          room.repairDeadline = dup.deadline;
+        }
+      }
       return dup;
     }
     const baseTime = reportedAt || this.hotelTime || '';
@@ -2962,6 +2998,7 @@ export class HotelOpsEngine extends EventEmitter {
       sourceMessageId,
     };
     this.maintenanceJobs.set(id, job);
+    if (sourceMessageId) this.maintenanceByMessage.set(sourceMessageId, job);
     const room = this.rooms.get(roomId);
     if (room) {
       room.needsRepair = true;
