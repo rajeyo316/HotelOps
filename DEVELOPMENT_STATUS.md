@@ -4,6 +4,10 @@ The Windows development checkpoint is on `codex/windows-dashboard` in [PR #1](ht
 
 `npm run dev` serves React, Express, SSE, and Vite hot reload at [http://localhost:3000](http://localhost:3000). `npm start` explicitly serves compiled assets. Windows checks verified both launch modes started in read-only mode, the expected HTML was served, TypeScript passed, and both production bundles built. The dashboard's eight sections rendered and navigated in the browser.
 
+The regression cycle passed 37/37 tests, 27/27 operation evaluations and 2/2 dashboard smoke tests. The browser connected to Vite hot reload on port 3000, and the production dashboard rendered and navigated at port 3100 during verification. The smoke suite verified the application served JavaScript, loaded hotel data, and delivered a second SSE snapshot after Sync in both launch modes. The fixture recorded zero hotel mutations.
+
+To resume, check out `codex/windows-dashboard`, run `npm install`, `npm run build` and `npm run test:dashboard`, then start with `npm run dev`. The remaining external verification is a real hotel connection and an authorized practice session.
+
 The evaluation runner initially passed 14/27. It advanced the simulator while the engine was in an in-flight startup cycle, and its Gemini double returned values that did not match the service contract. The runner now awaits every explicitly stepped cycle and uses production fallback behavior through a test interaction override. The client limiter and simulator share the virtual wall clock.
 
 Assignments now require the candidate to appear in fresh live inventory and require occupancy readback before reporting success. Uncertain automatic writes reconcile against room occupancy instead of stale booking reports. Pending notice reservations apply to manual room assignment. Notice feasibility considers existing staff commitments, repair state survives room responses without repair fields, and an ambiguous notice remains open. Manual and automatic replies share the same duplicate guard.

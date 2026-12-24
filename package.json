@@ -9,6 +9,7 @@
     "start": "node dist/server.mjs --production",
     "cli": "tsx server/cli.ts",
     "test": "tsx --test tests/*.test.ts",
+    "test:dashboard": "node --test tests/dashboard-smoke.mjs",
     "eval": "tsx evals/run.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
