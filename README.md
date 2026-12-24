@@ -129,6 +129,14 @@ Stop the development server before using the production server on the same port.
 
 For a local rollback, stop HotelOps and run `git switch --detach hotelops-practice-3-baseline`, then rebuild before launching. The tag preserves the published pre-hardening version. See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for the evidence limits.
 
+### Restarting during a session
+
+Keep the ignored `.hotelops-mutations.jsonl` in the same server working directory across restarts. It holds hashed write identifiers and acknowledgement times, and does not contain guest message text or credentials. A fresh process uses it to suppress repeats, restore recorded acknowledgements, and reconcile pending assignments and confirmed staff completion from hotel state. A reply with an unknown outcome stays unconfirmed because the hotel API has no reply readback or idempotency key.
+
+If a process crashed, confirm its PID is gone before clearing a stale `.hotelops.lock` or `.hotelops-mutations.jsonl.lock`. Keep the journal itself. Start the server in read-only mode, verify the hotel session and review pending actions before rearming operations. Only retire the journal between confirmed sessions if the upstream provides no distinct session identity and an operator has reviewed any unresolved actions.
+
+The rollback for the repeated 98/100 baseline is `hotelops-practice-4-baseline`. Use a clean checkout when rolling back. The older release does not read the write journal, so use it before a new session rather than switching during in-flight work.
+
 ### Running Headless via CLI (No Browser Required)
 Read-only readiness check:
 ```powershell

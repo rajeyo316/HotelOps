@@ -719,7 +719,7 @@ export function classifyMessageDeterministic(text: string): {
   requiresRepair: boolean;
   repairIssue?: string;
 } {
-  const lower = (text ?? '').toLowerCase();
+  const lower = (text ?? '').toLowerCase().replace(/[‘’]/g, "'");
   const topics = new Set<MessageTopic>();
   const escalationReasons: string[] = [];
   let requiresRepair = false;
@@ -753,21 +753,17 @@ export function classifyMessageDeterministic(text: string): {
     escalationReasons.push('Guest requested a refund or financial reimbursement');
   }
 
-  // Broken equipment / room problem — multilingual coverage
-  const repairMatch = lower.match(
-    /\b(broken|not working|doesn't work|does not work|stopped working|won't flush|won't drain|won't cool|won't heat|won't turn on|won't lock|stuck door|leaking|leak|dripping|clogged|blocked drain|no hot water|cold water only|ac broken|air conditioning|aircon|heating|heater|tv broken|television|lamp|bulb|light out|flicker|flickering|door lock|handle loose|loose rail|loose tap|window stuck|running toilet|noisy fan|broken bed|broken chair|broken curtain|curtain rail|toilet|shower|sink|faucet|tap|wifi router|out of order|kettle|fridge|refrigerator|minibar|hairdryer|safe won't open|ducha|no funciona|funciona mal|arreglar|arreglarla|arreglarlo|poca agua|sin agua caliente|fuga|gotera|rota|roto|aire acondicionado|calefacci[oó]n|inodoro|v[aá]ter|lavabo|grifo|enchufe|l[aá]mpara|bombilla|cerradura|douche|ne marche pas|ne fonctionne pas|r[eé]parer|fuite|dusche|funktioniert nicht|kaputt|reparieren|doccia|non funziona|riparare)\b/
-  );
-  if (repairMatch) {
+  // Equipment names describe the subject; a separate failure cue is required for a repair.
+  const faultText = lower
+    .replace(/\b(?:isn't|is not|wasn't|was not|not)\s+(?:broken|leaking|dripping|sparking|clogged)\b/g, '')
+    .replace(/\b(?:no|without)\s+(?:leak|leaks|dripping|sparks)\b/g, '');
+  const equipment = /\b(shower|toilet|sink|faucet|tap|drain|air conditioning|aircon|a\/c|ac|heating|heater|thermostat|tv|television|lamp|bulb|light|socket|outlet|wire|wiring|lock|handle|door|window|rail|fan|kettle|fridge|refrigerator|hairdryer|safe|bed|chair|curtain|wifi router|ducha|aire acondicionado|calefacci[oó]n|inodoro|v[aá]ter|lavabo|grifo|enchufe|l[aá]mpara|bombilla|cerradura|douche|robinet|dusche|doccia)\b/;
+  const failure = /\b(broken|not working|doesn't work|does not work|stopped working|won't (?:flush|drain|cool|heat|lock|turn on|stop running|open|close)|stuck|leaking|leak|dripping|clogged|blocked|flicker|flickering|sparks|sparking|burning|loose|running toilet|noisy fan|out of order|no funciona|funciona mal|arreglar(?:la|lo)?|poca agua|fuga|gotera|rota|roto|ne marche pas|ne fonctionne pas|r[eé]parer|fuit|fuite|funktioniert nicht|kaputt|reparieren|non funziona|riparare)\b/;
+  const directFault = /\b(no hot water|cold water only|sin agua caliente|light out|exposed wire|exposed wiring)\b/;
+  if (directFault.test(faultText) || (equipment.test(faultText) && failure.test(faultText))) {
     topics.add('room_problem');
-    // Only dispatch repair for physical broken equipment issues (not towels/soap)
-    if (
-      /\b(broken|not working|doesn't work|does not work|stopped working|won't flush|won't drain|won't cool|won't heat|won't turn on|won't lock|stuck door|leaking|leak|dripping|clogged|blocked|no hot water|aircon|air conditioning|ac |heating|heater|tv |lock|handle|loose rail|loose tap|window|toilet|shower|sink|faucet|tap|bulb|lamp|light|flicker|flickering|noisy fan|curtain rail|kettle|fridge|hairdryer|safe|out of order|sparks|electrical|exposed wire|ducha|no funciona|arreglar|arreglarla|arreglarlo|poca agua|sin agua caliente|fuga|gotera|rota|roto|aire acondicionado|calefacci[oó]n|inodoro|v[aá]ter|lavabo|grifo|enchufe|l[aá]mpara|bombilla|cerradura|douche|ne marche pas|ne fonctionne pas|r[eé]parer|fuite|dusche|funktioniert nicht|kaputt|reparieren|doccia|non funziona|riparare)\b/.test(
-        lower
-      )
-    ) {
-      requiresRepair = true;
-      repairIssue = extractShortIssue(text);
-    }
+    requiresRepair = true;
+    repairIssue = extractShortIssue(text);
   } else if (
     /\b(dirty|stain|towel|sheets|linen|pillow|soap|shampoo|smell|odor|odour|bug|insect|ant|cold room|hot room|missing|ba[nñ]o|toalla|sucia|sucio|s[aá]banas|almohada|olor|bicho)\b/.test(
       lower

@@ -160,6 +160,7 @@ export class HotelOpsEngine extends EventEmitter {
     this.api =
       options.apiClient ??
       new HotelApiClient({
+        mutationJournalPath: path.resolve(process.cwd(), '.hotelops-mutations.jsonl'),
         onRequest: (info) => {
           if (info.hotelTime) {
             this.updateHotelTime(info.hotelTime);
@@ -636,6 +637,7 @@ export class HotelOpsEngine extends EventEmitter {
 
     this.sessionFingerprint = nextFingerprint;
     this.dayStatus = nextStatus;
+    this.api.setMutationSession(nextFingerprint ?? res.hotelTime?.match(/^\d{4}-\d{2}-\d{2}/)?.[0] ?? null);
     if (nextStatus === 'finished' || nextStatus === 'not_started') this.api.setSessionWritable(false);
     else if (nextStatus === 'running') this.api.setSessionWritable(true);
   }
@@ -647,6 +649,7 @@ export class HotelOpsEngine extends EventEmitter {
       this.updateHotelTime(res.hotelTime);
     }
     const apiRooms = normalizeRoomsResponse(res.data);
+    this.api.reconcileObservedAssignments(apiRooms, res.hotelTime);
     for (const apiRoom of apiRooms) {
       const existing = this.rooms.get(apiRoom.room);
       if (!existing) {
@@ -1090,6 +1093,7 @@ export class HotelOpsEngine extends EventEmitter {
       case 'cleaning.finished': {
         const roomId = extractString(p, ['room', 'room_number']);
         if (roomId) {
+          this.api.reconcileStaffCompletion('clean', roomId, eventTime, SLA_MINUTES.CLEANING_DURATION);
           const room = this.ensureRoomExists(roomId);
           room.cleaning = false;
           room.clean = true;
@@ -1119,6 +1123,7 @@ export class HotelOpsEngine extends EventEmitter {
       case 'repair.finished': {
         const roomId = extractString(p, ['room', 'room_number']);
         if (roomId) {
+          this.api.reconcileStaffCompletion('repair', roomId, eventTime, SLA_MINUTES.REPAIR_DURATION);
           this.uncertainRepairs.delete(roomId);
           const room = this.ensureRoomExists(roomId);
           room.repairing = false;
@@ -1401,7 +1406,7 @@ export class HotelOpsEngine extends EventEmitter {
         });
         if (res.hotelTime) this.updateHotelTime(res.hotelTime);
         msg.replied = true;
-        msg.replyText = analysis.replyText;
+        msg.replyText = res.replayedAcknowledgement ? undefined : analysis.replyText;
         msg.repliedAt = res.hotelTime ?? this.hotelTime ?? '';
         msg.replySource = analysis.source;
         const rem = diffHotelMinutes(msg.repliedAt, msg.slaDeadline);
@@ -1410,7 +1415,7 @@ export class HotelOpsEngine extends EventEmitter {
         this.addLog(
           msg.escalate ? 'warn' : 'action',
           'messages',
-          `Replied to ${msg.guestName ?? msg.messageId} [${msg.topics.join(', ')}]${
+          `${res.replayedAcknowledgement ? 'Restored reply acknowledgement for' : 'Replied to'} ${msg.guestName ?? msg.messageId} [${msg.topics.join(', ')}]${
             msg.escalate ? ' (ESCALATED)' : ''
           }`
         );
@@ -1447,7 +1452,7 @@ export class HotelOpsEngine extends EventEmitter {
     const actionKey = `repair:${nextJob.id}`;
     this.executedActionKeys.add(actionKey);
     try {
-      const res = await this.api.repairRoom(nextJob.room);
+      const res = await this.api.repairRoom(nextJob.room, this.repairReportIdentity(nextJob));
       const t = res.hotelTime ?? this.hotelTime ?? '';
       if (t) this.updateHotelTime(t);
       nextJob.status = 'in_progress';
@@ -1463,7 +1468,7 @@ export class HotelOpsEngine extends EventEmitter {
       this.addLog(
         'action',
         'maintenance',
-        `Dispatched repair technician to room ${nextJob.room} (${nextJob.issue}). Expected finish ${nextJob.expectedFinish}.`
+        `${res.replayedAcknowledgement ? 'Restored repair dispatch acknowledgement for' : 'Dispatched repair technician to'} room ${nextJob.room} (${nextJob.issue}). Expected finish ${nextJob.expectedFinish}.`
       );
     } catch (err) {
       await this.handleMutationError(actionKey, err, `Repair room ${nextJob.room}`);
@@ -1680,7 +1685,7 @@ export class HotelOpsEngine extends EventEmitter {
 
       this.executedActionKeys.add(actionKey);
       try {
-        const res = await this.api.cleanRoom(job.room);
+        const res = await this.api.cleanRoom(job.room, job.dirtySince);
         const t = res.hotelTime ?? this.hotelTime ?? '';
         if (t) this.updateHotelTime(t);
 
@@ -2418,7 +2423,7 @@ export class HotelOpsEngine extends EventEmitter {
       const previousRoomId = booking.assignedRoom;
       const wasCheckedIn = booking.status === 'checked_in';
       try {
-        const res = await this.api.assignRoom(bookingId, roomId);
+        const res = await this.api.assignRoom(bookingId, roomId, previousRoomId);
         const t = res.hotelTime ?? this.hotelTime ?? '';
         if (t) this.updateHotelTime(t);
 
@@ -2524,7 +2529,7 @@ export class HotelOpsEngine extends EventEmitter {
     }
     this.executedActionKeys.add(actionKey);
     try {
-      const res = await this.api.cleanRoom(roomId);
+      const res = await this.api.cleanRoom(roomId, job.dirtySince);
       const t = res.hotelTime ?? this.hotelTime ?? '';
       if (t) this.updateHotelTime(t);
       room.cleaning = true;
@@ -2577,7 +2582,7 @@ export class HotelOpsEngine extends EventEmitter {
     }
     this.executedActionKeys.add(actionKey);
     try {
-      const res = await this.api.repairRoom(roomId);
+      const res = await this.api.repairRoom(roomId, this.repairReportIdentity(job));
       const t = res.hotelTime ?? this.hotelTime ?? '';
       if (t) this.updateHotelTime(t);
       room.repairing = true;
@@ -2637,7 +2642,7 @@ export class HotelOpsEngine extends EventEmitter {
       if (t) this.updateHotelTime(t);
       if (existing) {
         existing.replied = true;
-        existing.replyText = safeText;
+        existing.replyText = res.replayedAcknowledgement ? undefined : safeText;
         existing.topics = topics;
         existing.escalate = mustEscalate;
         existing.repliedAt = t;
@@ -2767,6 +2772,7 @@ export class HotelOpsEngine extends EventEmitter {
           const booking = this.bookings.get(bookingId);
           const applied = verifiedRoomIds.has(roomId) && room?.currentBookingId === bookingId;
           if (applied && booking && room) {
+            this.api.confirmRoomWrite('/assign', JSON.stringify([bookingId, roomId, null]), this.hotelTime);
             booking.assignedRoom = roomId;
             booking.status = 'checked_in';
             room.occupied = true;
@@ -2778,6 +2784,10 @@ export class HotelOpsEngine extends EventEmitter {
           const roomId = actionKey.split(':')[1];
           const room = this.rooms.get(roomId);
           const applied = Boolean(room?.cleaning || room?.clean);
+          const job = this.housekeepingJobs.get(roomId);
+          if (applied && job && verifiedRoomIds.has(roomId)) {
+            this.api.confirmRoomWrite('/clean', JSON.stringify([roomId, job.dirtySince]), this.hotelTime);
+          }
           if (!applied && room && !room.occupied) {
             this.scheduleActionRetry(actionKey, msg, 5000);
           }
@@ -2950,6 +2960,10 @@ export class HotelOpsEngine extends EventEmitter {
     return job;
   }
 
+  private repairReportIdentity(job: MaintenanceJob): string {
+    return job.sourceMessageId ?? job.reportedAt;
+  }
+
   private recomputeQueues(): void {
     const sortedHk = prioritizeHousekeepingQueue(
       [...this.housekeepingJobs.values()],
@@ -2975,11 +2989,18 @@ export class HotelOpsEngine extends EventEmitter {
   }
 
   private getActiveCleanerCount(): number {
-    return [...this.rooms.values()].filter((r) => r.cleaning).length;
+    const active = new Set([...this.rooms.values()].filter((room) => room.cleaning).map((room) => room.room));
+    for (const room of this.api.getJournaledStaffRooms('clean', this.rooms.keys(), this.hotelTime, SLA_MINUTES.CLEANING_DURATION)) {
+      active.add(room);
+    }
+    return active.size;
   }
 
   private getActiveRepairCount(): number {
     const active = new Set([...this.rooms.values()].filter((room) => room.repairing).map((room) => room.room));
+    for (const room of this.api.getJournaledStaffRooms('repair', this.rooms.keys(), this.hotelTime, SLA_MINUTES.REPAIR_DURATION)) {
+      active.add(room);
+    }
     for (const [room, until] of this.uncertainRepairs) {
       const remaining = diffHotelMinutes(this.hotelTime, until);
       if (remaining === null || remaining > 0) active.add(room);

@@ -39,6 +39,23 @@ The regression suite exercises those failure classes, readback and delayed confi
 
 Practice 3 feedback supplied by the owner: “Nothing went wrong with rooms or guests.” The scoring detail and message, repair and API logs needed to attribute the 2.2-point loss were unavailable.
 
+Practice 4 was also reported at **98/100**. Its category breakdown and operation logs were unavailable. Identical totals alone do not establish an identical point loss.
+
+## Practice 4 follow-up
+
+| Local verification | Baseline | Candidate |
+| --- | ---: | ---: |
+| Eight fixed guest-message cases | 3/8 exact | 8/8 exact |
+| Unit and regression tests | 42/42 | 43/43 |
+| Scenario Evals | 29/29 | 30/30 |
+| Seeded virtual hotel days | 24/24 | 24/24 |
+| Independent allocation oracle | 128/128 | 128/128 |
+| Dashboard smoke tests | 2/2 | 2/2 |
+
+The candidate passed type checking and the production build. Its original 29 Evals also passed. The new message fixtures exposed false equipment dispatches, a missed room problem on a safety complaint, and missed French and curly-apostrophe repair phrasing. These are independent local defects. The official data does not identify which of them, if any, cost practice points.
+
+The restart test uses a real loopback HTTP fixture and kills a worker after receiving each kind of POST. Inspected states cover responses lost after application, a clean request interrupted before application, saved acknowledgements, authentic assignment readback, too-early versus valid repair completion, and a new session reusing the same message ID. None of the ambiguous operations was repeated or claimed complete on restart. A request interrupted before application remains visibly unconfirmed because the API cannot prove a safe retry in every case.
+
 ## Final-readiness additions
 
 Final checkpoint on Windows: **42/42** unit and regression tests, **29/29** Evals, **2/2** dashboard smoke tests, TypeScript check and production build passed. No official session or credentialed probe was run. The preflight command correctly rejected missing credentials and the combination of `--preflight` and `--auto`.

@@ -1,5 +1,12 @@
 # Development status
 
+## After the repeated 98/100 practice
+
+- The previous published implementation is tagged `hotelops-practice-4-baseline`. Both latest totals were confirmed as 98/100. No new message/repair breakdown, API traces or execution logs were supplied, so a recurring official defect could not be attributed.
+- Targeted local cases caught false repair dispatch from a bare equipment mention and missed dispatch from a French leak report or curly apostrophe in “won’t flush.” The deterministic classifier now separates equipment from fault evidence while retaining valid secondary topics and safety/refund rules.
+- The API client writes a local mutation journal before its HTTP call. A restart can restore durable acknowledgements, suppress potentially duplicate POSTs and reconcile pending room assignments and staff work from authoritative evidence. The journal does not store keys or message bodies. Timing leases keep uncertain staff slots counted across restarts.
+- Remaining protocol limit: an ambiguous write that never reached the hotel can remain pending. Reply delivery cannot be reconciled locally without confirmation from the assessment UI or a supported API readback. Unknown or reused session identifiers can require manual journal review between sessions. The restart guard is local to the same server directory, and a rollback during an active session loses that guard.
+
 ## Final-assessment hardening
 
 - The published pre-change checkout is preserved by `hotelops-practice-3-baseline`. Practice 3 is owner-reported at 98/100. Original message and repair logs were unavailable, so the 17.8/20 outcome cannot be attributed to specific operations.
