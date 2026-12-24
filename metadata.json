@@ -1,0 +1,6 @@
+{
+  "name": "HotelOps — Autonomous Hotel Operations Agent",
+  "description": "Autonomous hotel operations agent and enterprise control center for operating the Azzurro Hotels REST API with constraint-based scheduling, Gemini reasoning, housekeeping and maintenance automation, and unexpected notice handling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
