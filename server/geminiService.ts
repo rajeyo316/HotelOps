@@ -419,7 +419,8 @@ export class GeminiHotelService {
       const reasons = escalate
         ? [...new Set([...(result.escalationReasons ?? []), ...det.escalationReasons])]
         : [];
-      const requiresRepair = Boolean(result.requiresRepair || det.requiresRepair);
+      const requiresRepair = det.requiresRepair ||
+        (result.requiresRepair && sanitizedTopics.includes('room_problem'));
       const draft = deterministicTopics.some((topic) => !result.topics.includes(topic))
         ? buildDeterministicReply(sanitizedTopics, {
             guestName: params.guestName,

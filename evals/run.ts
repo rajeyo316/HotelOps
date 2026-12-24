@@ -20,6 +20,9 @@ import { diffHotelMinutes } from '../src/shared/time.ts';
 import { BookingState, RoomState } from '../src/shared/types.ts';
 import { HotelApiSimulator } from './hotelSimulator.ts';
 import { setTimeout as delay } from 'node:timers/promises';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 type EvalCategory =
   | 'Room allocation'
@@ -60,6 +63,7 @@ const OFFICIAL_WEIGHTS: Record<string, number> = {
 
 const results: EvalResult[] = [];
 const realtimeFinal = process.argv.includes('--realtime-final');
+const selectedCase = process.argv.find((flag) => flag.startsWith('--case='))?.slice('--case='.length);
 
 async function runEval(
   id: string,
@@ -70,6 +74,7 @@ async function runEval(
   fn: () => Promise<{ actual: string; pass: boolean; reason?: string }> | { actual: string; pass: boolean; reason?: string }
 ): Promise<void> {
   if (realtimeFinal && id !== 'E2') return;
+  if (selectedCase && id !== selectedCase) return;
   const start = Date.now();
   try {
     const out = await fn();
@@ -110,6 +115,7 @@ function makeEngine(
   const api = new HotelApiClient({
     baseUrl: 'http://127.0.0.1:18080/api/hotel/v1',
     apiKey: 'eval-only-key',
+    mutationJournalPath: join(mkdtempSync(join(tmpdir(), 'hotelops-eval-')), '.hotelops-mutations.jsonl'),
     maxRps: opts?.maxRps ?? 4.2,
     timeoutMs: 4000,
     fetchImpl: async (input, init) => {
@@ -1474,6 +1480,32 @@ async function main(): Promise<void> {
     }
   );
 
+  await runEval(
+    'M1', 'AI / Fallback', 'Messages and repairs',
+    'Unseen informational, negated, multilingual and multi-topic guest requests',
+    'Exact topics, escalation and technician dispatch classification for every fixture',
+    () => {
+      const fixtures = [
+        { text: 'How do I turn on the air conditioning?', topics: ['question'], repair: false, escalate: false },
+        { text: 'Where is the kettle? What time is breakfast?', topics: ['question'], repair: false, escalate: false },
+        { text: 'The shower is not leaking, but the music upstairs is loud.', topics: ['noise'], repair: false, escalate: false },
+        { text: 'Le robinet fuit et il y a beaucoup de bruit.', topics: ['noise', 'room_problem'], repair: true, escalate: false },
+        { text: 'The socket is sparking and the party upstairs is loud. I need my money back.', topics: ['noise', 'refund', 'room_problem', 'safety'], repair: true, escalate: true },
+        { text: "I don't want a refund. The bathroom lamp is flickering.", topics: ['room_problem'], repair: true, escalate: false },
+        { text: 'Allegedly the heater is working. The toilet won’t flush, and what time is breakfast?', topics: ['question', 'room_problem'], repair: true, escalate: false },
+        { text: 'La ducha no funciona y quiero un reembolso.', topics: ['refund', 'room_problem'], repair: true, escalate: true },
+      ];
+      const failed = fixtures.flatMap((fixture, index) => {
+        const result = classifyMessageDeterministic(fixture.text);
+        return result.topics.slice().sort().join(',') === fixture.topics.join(',') &&
+          result.requiresRepair === fixture.repair && result.escalate === fixture.escalate
+          ? []
+          : [`case ${index + 1}: topics=${result.topics}, repair=${result.requiresRepair}, escalate=${result.escalate}`];
+      });
+      return { pass: failed.length === 0, actual: `${fixtures.length - failed.length}/${fixtures.length} exact classifications`, reason: failed.join('; ') };
+    }
+  );
+
   // -------------------------------------------------------------------------
   // REPORT OUTPUT
   // -------------------------------------------------------------------------
@@ -1509,6 +1541,7 @@ async function main(): Promise<void> {
   console.log(`  ${'Platform & resilience'.padEnd(24)} (guardrail):     ${platPassed}/${platResults.length} ${platPassed === platResults.length ? 'PASS' : 'FAIL'}`);
 
   const totalPassed = results.filter((r) => r.pass).length;
+  if (!results.length) throw new Error('No evaluation matched the selected case.');
   const totalFailed = results.length - totalPassed;
   console.log('---------------------------------------------------------------------');
   console.log(`  TOTAL: ${totalPassed}/${results.length} PASS, ${totalFailed} FAIL`);

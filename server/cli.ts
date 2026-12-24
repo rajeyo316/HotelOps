@@ -37,7 +37,7 @@ async function main() {
   }
 
   if (preflight) {
-    const lockPresent = existsSync('.hotelops.lock');
+    const lockPresent = existsSync('.hotelops.lock') || existsSync('.hotelops-mutations.jsonl.lock');
     const diagnostics = await engine.runConnectionDiagnostics();
     for (const result of diagnostics.results) {
       console.log(`${result.endpoint}  ${result.httpStatus ?? '—'}  ${result.status}  hotel_time=${result.hotelTime ?? '—'}`);

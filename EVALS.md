@@ -39,6 +39,31 @@ The regression suite exercises those failure classes, readback and delayed confi
 
 Practice 3 feedback supplied by the owner: “Nothing went wrong with rooms or guests.” The scoring detail and message, repair and API logs needed to attribute the 2.2-point loss were unavailable.
 
+Practice 4 was also reported at **98/100**. Its category breakdown and operation logs were unavailable. Identical totals alone do not establish an identical point loss.
+
+## Practice 4 follow-up
+
+| Local verification | Baseline | Candidate |
+| --- | ---: | ---: |
+| Eight fixed guest-message cases | 3/8 exact | 8/8 exact |
+| Unit and regression tests | 42/42 | 45/45 |
+| Scenario Evals | 29/29 | 30/30 |
+| Seeded virtual hotel days | 24/24 | 24/24 |
+| Independent allocation oracle | 128/128 | 128/128 |
+| Dashboard smoke tests | 2/2 | 2/2 |
+
+The candidate passed type checking and the production build. Its original 29 Evals also passed. The new message fixtures exposed false equipment dispatches, a missed room problem on a safety complaint, and missed French and curly-apostrophe repair phrasing. These are independent local defects. The official data does not identify which of them, if any, cost practice points.
+
+The automated scenario suite now uses the same persistent journal as production. Enabling it initially regressed I2, where an assignment returned HTTP 200 without appearing in room inventory. The journal treated the HTTP acknowledgement as final. The fix keeps verified occupancy authoritative and only reopens an unverified acknowledgement when room inventory still proves vacancy on a later readback. With the journal enabled, I2 passed with two attempts, the guest in room 203 and zero violations. All 30 journaled Evals passed, including all 24 seeded days with zero violations in the worst day and a peak of four requests per second.
+
+The restart test uses a real loopback HTTP fixture and kills a worker after receiving each kind of POST. Inspected states cover responses lost after application, a clean request interrupted before application, saved acknowledgements, authentic assignment readback, too-early versus valid repair completion, and a new session reusing the same message ID. None of the ambiguous operations was repeated or claimed complete on restart. A request interrupted before application remains visibly unconfirmed because the API cannot prove a safe retry in every case.
+
+### Full wall-clock comparison
+
+Executed `npm run eval -- --realtime-final` to completion on both the rollback checkout and the journal-enabled candidate, with the isolated hotel clock paced from 06:00 to 22:00 over 30 real minutes per run. Both passed with zero recorded violations, 2/2 timely arrivals, and 1/1 notice. Peak observed requests per second were four on the baseline and five on the candidate. Five was within the hotel limit, but exceeded the intended internal budget.
+
+The limiter measured from before the synchronous journal operation and could also dispatch after a timer woke early. It now rechecks a monotonic deadline and measures from immediately before HTTP dispatch, with a one-millisecond margin. The final timing change is verified separately by the simulated early-wake test, a real-clock burst with 25 journaled writes, and the full accelerated suite. A second 30-minute run after this narrow fix was not completed during this release.
+
 ## Final-readiness additions
 
 Final checkpoint on Windows: **42/42** unit and regression tests, **29/29** Evals, **2/2** dashboard smoke tests, TypeScript check and production build passed. No official session or credentialed probe was run. The preflight command correctly rejected missing credentials and the combination of `--preflight` and `--auto`.
