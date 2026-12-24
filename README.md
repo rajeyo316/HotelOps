@@ -1,4 +1,4 @@
-# HotelOps — Autonomous Hotel Operations Agent
+# HotelOps - Autonomous Hotel Operations Agent
 
 HotelOps is a full-stack autonomous operations agent and enterprise control center designed to operate the **Azzurro Hotels** simulated hotel (20 rooms across 4 floors, 06:00–22:00) through its official REST API.
 
