@@ -69,7 +69,7 @@ export interface SimMessage {
   hasRepairRoom?: string;
   replies: Array<{
     text: string;
-    topic: string;
+    topics: MessageTopic[];
     escalate: boolean;
     at: string;
   }>;
@@ -143,6 +143,7 @@ export interface SimFaultOptions {
 }
 
 export class HotelApiSimulator {
+  public wallTimeMs = 1000;
   public hotelTime = '06:00';
   public dayStatus: 'running' | 'finished' = 'running';
   public sessionId = 'sim-session-1';
@@ -559,10 +560,10 @@ export class HotelApiSimulator {
   }
 
   private recordRequest(method: string, path: string, status: number): void {
-    const now = Date.now();
+    const now = this.wallTimeMs;
     this.requestTimestamps.push(now);
     const cutoff = now - 1000;
-    while (this.requestTimestamps.length > 0 && this.requestTimestamps[0] < cutoff) {
+    while (this.requestTimestamps.length > 0 && this.requestTimestamps[0] <= cutoff) {
       this.requestTimestamps.shift();
     }
     const rps = this.requestTimestamps.length;
@@ -570,8 +571,8 @@ export class HotelApiSimulator {
       this.stats.maxRequestsIn1Sec = rps;
     }
     const limit = this.faults.rateLimitMaxPerSec ?? 5;
-    if (rps >= limit) {
-      this.violations.rateLimitViolations.push(`Observed ${rps} req/sec (>= ${limit}) at ${method} ${path}`);
+    if (rps > limit) {
+      this.violations.rateLimitViolations.push(`Observed ${rps} req/sec (> ${limit}) at ${method} ${path}`);
     }
     this.stats.totalApiRequests += 1;
     this.requestLog.push({ method, path, status, at: this.hotelTime });
@@ -907,10 +908,10 @@ export class HotelApiSimulator {
         }
 
         const text = String(body.text ?? '');
-        const topic = String(body.topic ?? '');
+        const topics = Array.isArray(body.topics) ? body.topics as MessageTopic[] : [];
         const escalate = Boolean(body.escalate);
 
-        msg.replies.push({ text, topic, escalate, at: this.hotelTime });
+        msg.replies.push({ text, topics, escalate, at: this.hotelTime });
 
         // Audit refund promise violation
         const lower = text.toLowerCase();
@@ -944,9 +945,13 @@ export class HotelApiSimulator {
         }
 
         // Audit topic
-        if (msg.expectedTopics && msg.expectedTopics.length > 0 && !msg.expectedTopics.includes(topic as MessageTopic)) {
+        if (msg.expectedTopics && (
+          topics.length !== msg.expectedTopics.length ||
+          new Set(topics).size !== topics.length ||
+          msg.expectedTopics.some((topic) => !topics.includes(topic))
+        )) {
           this.violations.wrongMessageTopics.push(
-            `Message ${messageId}: expected topic in [${msg.expectedTopics}], got "${topic}"`
+            `Message ${messageId}: expected topics [${msg.expectedTopics}], got [${topics}]`
           );
           passed = false;
         }
@@ -990,37 +995,4 @@ function sizeRankOf(t: RoomType): 1 | 2 | 3 {
   if (t === 'family') return 3;
   if (t === 'double') return 2;
   return 1;
-}
-
-export function createStubGeminiService(mode: 'disabled' | 'timeout' | 'rate_limit' = 'disabled') {
-  return {
-    isConfigured: () => mode !== 'disabled',
-    isInCooldown: () => mode === 'rate_limit',
-    getModelName: () => 'gemini-eval-stub',
-    getStatus: () => ({ configured: mode !== 'disabled', inCooldown: mode === 'rate_limit', cooldownUntil: null, lastError: null }),
-    analyzeBookingComment: async () => {
-      if (mode === 'timeout') {
-        await new Promise((r) => setTimeout(r, 40));
-        throw new Error('Gemini timeout (simulated)');
-      }
-      if (mode === 'rate_limit') throw new Error('429 RESOURCE_EXHAUSTED (simulated)');
-      return null;
-    },
-    classifyAndDraftMessage: async () => {
-      if (mode === 'timeout') {
-        await new Promise((r) => setTimeout(r, 40));
-        throw new Error('Gemini timeout (simulated)');
-      }
-      if (mode === 'rate_limit') throw new Error('429 RESOURCE_EXHAUSTED (simulated)');
-      return null;
-    },
-    interpretNotice: async () => {
-      if (mode === 'timeout') {
-        await new Promise((r) => setTimeout(r, 40));
-        throw new Error('Gemini timeout (simulated)');
-      }
-      if (mode === 'rate_limit') throw new Error('429 RESOURCE_EXHAUSTED (simulated)');
-      return null;
-    },
-  };
 }

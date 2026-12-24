@@ -72,6 +72,13 @@ It connects exclusively to the real API (`https://ai-interview.azzurrohotels.com
    ```powershell
    npm test
    ```
+6. Run the isolated scenario evaluations:
+   ```powershell
+   npm run eval
+   npm run lint
+   npm run build
+   ```
+   See [EVALS.md](EVALS.md) for the simulator profiles, reported results and official practice evidence.
 
 ### Running the Dashboard + Autonomous Backend (Windows)
 ```powershell

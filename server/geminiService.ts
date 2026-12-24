@@ -41,6 +41,7 @@ export interface NoticeInterpretationResult {
  */
 export class GeminiHotelService {
   private readonly client: GoogleGenAI | null;
+  private readonly interactionOverride?: () => Promise<{ output_text?: string }>;
   private readonly timeoutMs: number;
   private readonly onError?: (info: {
     operation: string;
@@ -52,6 +53,7 @@ export class GeminiHotelService {
   constructor(options?: {
     apiKey?: string;
     timeoutMs?: number;
+    interactionOverride?: () => Promise<{ output_text?: string }>;
     onError?: (info: {
       operation: string;
       message: string;
@@ -60,6 +62,7 @@ export class GeminiHotelService {
   }) {
     const apiKey = (options?.apiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
     this.timeoutMs = options?.timeoutMs ?? 7500;
+    this.interactionOverride = options?.interactionOverride;
     this.onError = options?.onError;
     this.client = apiKey
       ? new GoogleGenAI({
@@ -70,7 +73,7 @@ export class GeminiHotelService {
   }
 
   public isConfigured(): boolean {
-    return this.client !== null;
+    return this.client !== null || this.interactionOverride !== undefined;
   }
 
   public isInQuotaCooldown(): boolean {
@@ -100,14 +103,14 @@ export class GeminiHotelService {
     input: string,
     schema: Record<string, unknown>
   ): Promise<T> {
-    if (!this.client) {
+    if (!this.isConfigured()) {
       throw new Error('GEMINI_API_KEY not configured');
     }
     if (this.isInQuotaCooldown()) {
       throw new Error('Gemini API is in rate-limit cooldown');
     }
 
-    const call = this.client.interactions.create({
+    const call = this.interactionOverride?.() ?? this.client!.interactions.create({
       model: GEMINI_MODEL,
       system_instruction: systemInstruction,
       input,
@@ -120,16 +123,18 @@ export class GeminiHotelService {
       },
     });
 
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Gemini request timed out')), this.timeoutMs)
-    );
-
-    const interaction = await Promise.race([call, timeoutPromise]);
-    const raw = interaction.output_text?.trim();
-    if (!raw) {
-      throw new Error('Empty JSON response from Gemini');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Gemini request timed out')), this.timeoutMs);
+      });
+      const interaction = await Promise.race([call, timeoutPromise]);
+      const raw = interaction.output_text?.trim();
+      if (!raw) throw new Error('Empty JSON response from Gemini');
+      return JSON.parse(raw) as T;
+    } finally {
+      clearTimeout(timer);
     }
-    return JSON.parse(raw) as T;
   }
 
   /**
@@ -145,7 +150,7 @@ export class GeminiHotelService {
         ? context.requestedType
         : 'single';
     const deterministic = parseBookingCommentDeterministic(comment, reqType);
-    if (!comment.trim() || !this.client || this.isInQuotaCooldown() || isTrivialComment(comment)) {
+    if (!comment.trim() || !this.isConfigured() || this.isInQuotaCooldown() || isTrivialComment(comment)) {
       return deterministic;
     }
 
@@ -310,7 +315,7 @@ export class GeminiHotelService {
   }> {
     const det = classifyMessageDeterministic(params.text);
 
-    if (!this.client || this.isInQuotaCooldown()) {
+    if (!this.isConfigured() || this.isInQuotaCooldown()) {
       const reply = buildDeterministicReply(det.topics, {
         guestName: params.guestName,
         room: params.room,
@@ -450,7 +455,7 @@ export class GeminiHotelService {
     bookings: BookingState[];
   }): Promise<NoticeInterpretationResult> {
     const det = interpretNoticeDeterministic(params.noticeText, params.rooms, params.bookings);
-    if (!this.client || this.isInQuotaCooldown()) {
+    if (!this.isConfigured() || this.isInQuotaCooldown()) {
       return det;
     }
 

@@ -651,10 +651,20 @@ test('Transient 409 cleaner-busy retries after stated time and uncertain POST /a
 });
 
 test('manualAssign clears old room occupancy when relocating a checked-in guest', async () => {
+  let moved = false;
   const fakeApi = new HotelApiClient({
     baseUrl: 'http://127.0.0.1:9994/api/hotel/v1',
     apiKey: 'test-key',
-    fetchImpl: async () => new Response(JSON.stringify({ hotel_time: '15:00', ok: true }), { status: 200 }),
+    fetchImpl: async (_input, init) => {
+      if (init?.method === 'POST') moved = true;
+      return Response.json({
+        hotel_time: '15:00',
+        rooms: [
+          { room: '201', occupied_by: moved ? null : 'B4472', clean: !moved },
+          { room: '101', occupied_by: moved ? 'B4472' : null, clean: true },
+        ],
+      });
+    },
   });
 
   const engine = new HotelOpsEngine({ apiClient: fakeApi, enableFileLock: false });
@@ -697,6 +707,21 @@ test('Gemini service skips trivial comments and falls back cleanly on missing/co
   assert.equal(fallbackReply.source, 'deterministic');
   assert.ok(fallbackReply.topics.includes('room_problem'));
   assert.equal(fallbackReply.requiresRepair, true);
+});
+
+test('Gemini structured requirements preserve a deterministic floor constraint', async () => {
+  const gemini = new GeminiHotelService({
+    apiKey: '',
+    interactionOverride: async () => ({
+      output_text: JSON.stringify({ mandatoryMinRoomType: 'double', confidence: 0.9 }),
+    }),
+  });
+  const requirements = await gemini.analyzeBookingComment(
+    'Floor 3 or higher, please. Le petit lit ne convient pas à notre séjour.',
+    { requestedType: 'single' }
+  );
+  assert.equal(requirements.minFloor, 3);
+  assert.equal(requirements.mandatoryMinRoomType, 'double');
 });
 
 test('Regression: consecutive assignments NEVER reuse occupied rooms 301 or 204', async () => {
@@ -1470,7 +1495,13 @@ test('Engine exposes performance telemetry and records blocked occupied-room man
   const fakeApi = new HotelApiClient({
     baseUrl: 'http://127.0.0.1:9986/api/hotel/v1',
     apiKey: 'test-key',
-    fetchImpl: async () => new Response(JSON.stringify({ hotel_time: '15:00' }), { status: 200 }),
+    fetchImpl: async (_input, init) => {
+      assert.notEqual(init?.method, 'POST');
+      return Response.json({
+        hotel_time: '15:00',
+        rooms: [{ room: '301', occupied_by: 'B4588', clean: true }],
+      });
+    },
   });
 
   const engine = new HotelOpsEngine({
@@ -1794,6 +1825,40 @@ test('manualAssign verifies GET /rooms readback and refreshRooms protects checke
 
   await (engine as unknown as { refreshBookings: (init: boolean) => Promise<void> }).refreshBookings(false);
   assert.equal(engine.getSnapshot().bookings.find((b) => b.bookingId === 'BM1')?.status, 'checked_in');
+  engine.shutdown();
+});
+
+test('Manual assignment requires live inventory before dispatch and room occupancy after dispatch', async () => {
+  let supplyInventory = false;
+  let posts = 0;
+  const api = new HotelApiClient({
+    baseUrl: 'http://127.0.0.1:9990/api/hotel/v1',
+    apiKey: 'test-key',
+    maxRps: 4,
+    fetchImpl: async (_input, init) => {
+      if (init?.method === 'POST') {
+        posts++;
+        supplyInventory = false;
+        return Response.json({ hotel_time: '10:00', ok: true });
+      }
+      return Response.json({
+        hotel_time: '10:00',
+        rooms: supplyInventory ? [{ room: '201', clean: true, occupied_by: null }] : [],
+      });
+    },
+  });
+  const engine = new HotelOpsEngine({ apiClient: api, enableFileLock: false });
+  engine.seedStateForTesting({
+    hotelTime: '10:00',
+    rooms: [makeRoom('201')],
+    bookings: [makeBooking('B1', { status: 'arrived', requestedType: 'single' })],
+  });
+  assert.equal((await engine.manualAssign('B1', '201')).ok, false);
+  assert.equal(posts, 0);
+  supplyInventory = true;
+  assert.equal((await engine.manualAssign('B1', '201')).ok, false);
+  assert.equal(posts, 1);
+  assert.equal(engine.getSnapshot().bookings.find((booking) => booking.bookingId === 'B1')?.status, 'arrived');
   engine.shutdown();
 });
 

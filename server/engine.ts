@@ -72,6 +72,8 @@ export interface HotelOpsEngineOptions {
   pollIntervalMs?: number;
   lockFilePath?: string | null;
   enableFileLock?: boolean;
+  scheduleCycles?: boolean;
+  now?: () => number;
 }
 
 const DEFAULT_LOCK_FILE = path.resolve(process.cwd(), '.hotelops.lock');
@@ -85,6 +87,8 @@ export class HotelOpsEngine extends EventEmitter {
   public readonly gemini: GeminiHotelService;
 
   private readonly pollIntervalMs: number;
+  private readonly scheduleCycles: boolean;
+  private readonly now: () => number;
   private readonly lockFilePath: string | null;
   private readonly enableFileLock: boolean;
 
@@ -140,6 +144,8 @@ export class HotelOpsEngine extends EventEmitter {
 
   constructor(options: HotelOpsEngineOptions = {}) {
     super();
+    this.scheduleCycles = options.scheduleCycles ?? true;
+    this.now = options.now ?? Date.now;
     this.pollIntervalMs = Math.max(
       1000,
       Number(options.pollIntervalMs ?? process.env.POLL_INTERVAL_MS ?? 2000)
@@ -333,13 +339,13 @@ export class HotelOpsEngine extends EventEmitter {
     this.emitSnapshot();
 
     // Run immediately, then on interval without overlapping ticks
-    void this.runCycle();
-    this.pollTimer = setInterval(() => {
-      if (this.automationMode === 'active') {
-        void this.runCycle();
-      }
-    }, this.pollIntervalMs);
-    this.pollTimer.unref?.();
+    if (this.scheduleCycles) {
+      void this.runCycle();
+      this.pollTimer = setInterval(() => {
+        if (this.automationMode === 'active') void this.runCycle();
+      }, this.pollIntervalMs);
+      this.pollTimer.unref?.();
+    }
 
     return {
       ok: true,
@@ -407,7 +413,7 @@ export class HotelOpsEngine extends EventEmitter {
       this.waitingForNextSession = false;
 
       // 2. Refresh rooms frequently (every 6s) and initial/periodic bookings baseline (every 45s)
-      const now = Date.now();
+      const now = this.now();
       if (this.rooms.size === 0 || now - this.lastRoomsRefreshMs >= 6000) {
         await this.refreshRooms();
       }
@@ -629,9 +635,9 @@ export class HotelOpsEngine extends EventEmitter {
     this.dayStatus = nextStatus;
   }
 
-  private async refreshRooms(): Promise<void> {
+  private async refreshRooms(): Promise<Set<string>> {
     const res = await this.api.getRooms();
-    this.lastRoomsRefreshMs = Date.now();
+    this.lastRoomsRefreshMs = this.now();
     if (res.hotelTime) {
       this.updateHotelTime(res.hotelTime);
     }
@@ -664,12 +670,18 @@ export class HotelOpsEngine extends EventEmitter {
             (existing.currentBookingId === resolvedBookingId ? existing.currentGuestName : undefined)
           : undefined;
 
+      const explicitRepairComplete = [
+        'repairing', 'under_repair', 'in_maintenance', 'technician_inside', 'repair_inside',
+      ].some((key) => apiRoom.raw?.[key] === false) && !apiRoom.repairing;
+      const repairing = apiRoom.repairing || (existing.repairing && !explicitRepairComplete);
+
       // Preserve local notice restrictions, repair metadata, and active deadline tracking
       const merged: RoomState = {
         ...apiRoom,
         noticeRestricted: existing.noticeRestricted,
         noticeRestrictionReason: existing.noticeRestrictionReason,
         needsRepair: apiRoom.needsRepair || existing.needsRepair,
+        repairing,
         repairIssue: apiRoom.repairIssue || existing.repairIssue,
         repairReportedAt: existing.repairReportedAt,
         repairDeadline: existing.repairDeadline,
@@ -717,8 +729,8 @@ export class HotelOpsEngine extends EventEmitter {
         }
       }
       // Sync repair completion if API clears repairing flag
-      if (existing.repairing && !apiRoom.repairing) {
-        merged.needsRepair = false;
+      if (existing.repairing && explicitRepairComplete) {
+        merged.needsRepair = apiRoom.needsRepair;
         merged.repairExpectedFinish = undefined;
       }
 
@@ -736,6 +748,7 @@ export class HotelOpsEngine extends EventEmitter {
       }
     }
     this.refreshAllNoticeObligations();
+    return new Set(apiRooms.map((room) => room.room));
   }
 
   private async refreshBookings(initialLoad: boolean): Promise<void> {
@@ -743,7 +756,7 @@ export class HotelOpsEngine extends EventEmitter {
     const maxPages = 25;
 
     const firstRes = await this.api.getBookings(1);
-    this.lastBookingsRefreshMs = Date.now();
+    this.lastBookingsRefreshMs = this.now();
     if (firstRes.hotelTime) {
       this.updateHotelTime(firstRes.hotelTime);
     }
@@ -1313,7 +1326,7 @@ export class HotelOpsEngine extends EventEmitter {
 
     for (const msg of pending) {
       const actionKey = `reply:${msg.messageId}`;
-      if (this.executedActionKeys.has(actionKey)) continue;
+      if (this.executedActionKeys.has(actionKey) || this.isActionCoolingDown(actionKey)) continue;
 
       // Backfill room from latest booking state if omitted on message event
       if (!msg.room && msg.bookingId) {
@@ -1341,6 +1354,7 @@ export class HotelOpsEngine extends EventEmitter {
           ? `occupied=${room.occupied}, clean=${room.clean}, cleaning=${room.cleaning}, repairing=${room.repairing}`
           : 'no assigned room yet',
       });
+      if (msg.replied || this.executedActionKeys.has(actionKey)) continue;
 
       msg.topics = sanitizeTopics(analysis.topics);
       msg.escalate = analysis.escalate;
@@ -1469,8 +1483,9 @@ export class HotelOpsEngine extends EventEmitter {
       }
 
       // 2. Fetch authoritative fresh GET /rooms immediately before allocating
+      let verifiedRoomIds: Set<string>;
       try {
-        await this.refreshRooms();
+        verifiedRoomIds = await this.refreshRooms();
       } catch (err) {
         this.addLog(
           'warn',
@@ -1496,7 +1511,7 @@ export class HotelOpsEngine extends EventEmitter {
 
         const reservedRoomIds = getNoticeReservedRoomIds(this.notices.values());
         const unlockedRooms = [...this.rooms.values()].filter(
-          (r) => !this.pendingRoomLocks.has(r.room) && !reservedRoomIds.has(r.room)
+          (r) => verifiedRoomIds.has(r.room) && !this.pendingRoomLocks.has(r.room) && !reservedRoomIds.has(r.room)
         );
         const recommendations = computeOptimalAssignments(
           waiting,
@@ -1560,15 +1575,12 @@ export class HotelOpsEngine extends EventEmitter {
           room.currentBookingId = booking.bookingId;
           room.currentGuestName = booking.guestName;
 
-          let confirmedByRooms = true;
+          let confirmedByRooms = false;
           try {
-            await this.refreshRooms();
+            verifiedRoomIds = await this.refreshRooms();
             const freshRoom = this.rooms.get(room.room);
-            if (
-              freshRoom &&
-              (!freshRoom.occupied || freshRoom.currentBookingId !== booking.bookingId)
-            ) {
-              confirmedByRooms = false;
+            confirmedByRooms = verifiedRoomIds.has(room.room) && freshRoom?.currentBookingId === booking.bookingId;
+            if (!confirmedByRooms && freshRoom) {
               this.recordMonitorIncident({
                 category: 'room_allocation',
                 type: 'unconfirmed_assign',
@@ -1591,7 +1603,8 @@ export class HotelOpsEngine extends EventEmitter {
               );
             }
           } catch {
-            // Keep optimistic lock if transient readback fails; next cycle reconciles
+            // Preserve the local exclusion and refresh before any further assignments.
+            verifiedRoomIds.clear();
           }
 
           if (confirmedByRooms) {
@@ -1688,11 +1701,15 @@ export class HotelOpsEngine extends EventEmitter {
       rooms: [...this.rooms.values()],
       bookings: [...this.bookings.values()],
     });
+    const suppliedDeadline = extractString(raw, ['deadline', 'due_at', 'dueAt']);
+    const deadline = suppliedDeadline && parseHotelTime(suppliedDeadline).minutesOfDay !== null
+      ? suppliedDeadline
+      : interpretation.deadline;
 
     const { obligations, relocationRequired, ambiguityAlert } = buildNoticeObligations({
       noticeId,
       text,
-      deadline: interpretation.deadline,
+      deadline,
       affectedRooms: interpretation.affectedRooms,
       proposedActions: interpretation.proposedActions,
       rooms: [...this.rooms.values()],
@@ -1748,14 +1765,14 @@ export class HotelOpsEngine extends EventEmitter {
             { fromObligation: true }
           )
         );
-        if (rm) {
-          this.ensureMaintenanceJob(
-            obl.room,
-            `Notice requirement: ${text.slice(0, 90)}`,
-            receivedAt || this.hotelTime || '',
-            true
-          );
-        }
+      }
+      if (rm && obl.requiredConditions.includes('repaired') && !rm.repairing) {
+        this.ensureMaintenanceJob(
+          obl.room,
+          `Notice requirement: ${text.slice(0, 90)}`,
+          receivedAt || this.hotelTime || '',
+          true
+        );
       }
     }
 
@@ -1763,7 +1780,7 @@ export class HotelOpsEngine extends EventEmitter {
       noticeId,
       text,
       receivedAt,
-      deadline: interpretation.deadline,
+      deadline,
       summary: interpretation.summary,
       affectedRooms: [...new Set([...interpretation.affectedRooms, ...obligations.map((o) => o.room)])].sort(),
       affectedBookings: interpretation.affectedBookings,
@@ -2301,7 +2318,7 @@ export class HotelOpsEngine extends EventEmitter {
     const satisfiedObligations = obligations.filter((o) => o.status === 'satisfied');
 
     const allActionsClear = pending === 0 && failed === 0;
-    const allObligationsSatisfied = unmetObligations.length === 0;
+    const allObligationsSatisfied = unmetObligations.length === 0 && !notice.ambiguityAlert;
 
     if (overdueObligations.length > 0) {
       notice.status = 'expired';
@@ -2335,65 +2352,55 @@ export class HotelOpsEngine extends EventEmitter {
         };
       }
 
-      // Refresh authoritative room state before manual validation (safe if mock returns empty)
+      const booking = this.bookings.get(bookingId);
+      if (!booking) return { ok: false, message: `Booking ${bookingId} was not found in current inventory.` };
+      await this.ensureBookingCommentAnalyzed(booking);
+
+      // Do not dispatch against a stale room snapshot.
       if (this.api.isConfigured()) {
         try {
-          await this.refreshRooms();
+          const verified = await this.refreshRooms();
+          if (!verified.has(roomId)) return { ok: false, message: `Room ${roomId} was not returned by GET /rooms.` };
         } catch {
-          // Proceed only against validated cached state if transient GET fails
+          return { ok: false, message: 'Unable to verify live room availability.' };
         }
       }
 
-      const booking = this.bookings.get(bookingId);
       const room = this.rooms.get(roomId);
       if (!room) {
         return { ok: false, message: `Room ${roomId} was not found in current inventory.` };
       }
-      if (booking) {
-        await this.ensureBookingCommentAnalyzed(booking);
-        const check = evaluateRoomSuitability(booking, room, {
-          ignoreOccupied: false,
-        });
-        if (!check.suitable) {
-          const isOccupiedAttempt = room.occupied || check.reasons.some((r) => /occupied/i.test(r));
-          this.recordMonitorIncident({
-            category: 'room_allocation',
-            type: isOccupiedAttempt ? 'occupied_room_attempt' : 'unsuitable_room',
-            severity: isOccupiedAttempt ? 'critical' : 'warning',
-            reference: `${booking.guestName} (${booking.bookingId}) → Room ${room.room}`,
-            apiAction: 'Manual POST /assign (blocked)',
-            apiOutcome: `Blocked: ${check.reasons.join('; ')}`,
-            message: isOccupiedAttempt
-              ? `Blocked manual occupied-room assignment: ${booking.bookingId} → room ${room.room}.`
-              : `Blocked manual unsuitable assignment: ${booking.bookingId} → room ${room.room} (${check.reasons.join('; ')}).`,
-            rootCause: check.reasons.join('; '),
-            recommendedFix: 'Select a vacant, clean, suitable room matching all guest constraints.',
-          });
-          return {
-            ok: false,
-            message: `Validation blocked assignment: ${check.reasons.join('; ')}`,
-          };
-        }
-      } else if (room.occupied || !room.clean || room.cleaning || room.repairing) {
+      if (getNoticeReservedRoomIds(this.notices.values()).has(roomId)) {
+        return { ok: false, message: `Room ${roomId} is reserved for an active notice.` };
+      }
+      const check = evaluateRoomSuitability(booking, room, {
+        ignoreOccupied: false,
+      });
+      if (!check.suitable) {
+        const isOccupiedAttempt = room.occupied || check.reasons.some((r) => /occupied/i.test(r));
         this.recordMonitorIncident({
           category: 'room_allocation',
-          type: room.occupied ? 'occupied_room_attempt' : 'unsuitable_room',
-          severity: room.occupied ? 'critical' : 'warning',
-          reference: `${bookingId} → Room ${roomId}`,
+          type: isOccupiedAttempt ? 'occupied_room_attempt' : 'unsuitable_room',
+          severity: isOccupiedAttempt ? 'critical' : 'warning',
+          reference: `${booking.guestName} (${booking.bookingId}) → Room ${room.room}`,
           apiAction: 'Manual POST /assign (blocked)',
-          apiOutcome: `Room ${roomId} unavailable (occupied=${room.occupied}, clean=${room.clean})`,
-          message: `Blocked manual assignment to unavailable room ${roomId} for ${bookingId}.`,
-          rootCause: `Room ${roomId} is not vacant, clean, and available.`,
-          recommendedFix: 'Wait for checkout/cleaning completion or choose an available room.',
+          apiOutcome: `Blocked: ${check.reasons.join('; ')}`,
+          message: isOccupiedAttempt
+            ? `Blocked manual occupied-room assignment: ${booking.bookingId} → room ${room.room}.`
+            : `Blocked manual unsuitable assignment: ${booking.bookingId} → room ${room.room} (${check.reasons.join('; ')}).`,
+          rootCause: check.reasons.join('; '),
+          recommendedFix: 'Select a vacant, clean, suitable room matching all guest constraints.',
         });
         return {
           ok: false,
-          message: `Room ${roomId} is not vacant, clean, and available.`,
+          message: `Validation blocked assignment: ${check.reasons.join('; ')}`,
         };
       }
 
       this.pendingRoomLocks.add(roomId);
       this.pendingBookingLocks.add(bookingId);
+      const previousRoomId = booking.assignedRoom;
+      const wasCheckedIn = booking.status === 'checked_in';
       try {
         const res = await this.api.assignRoom(bookingId, roomId);
         const t = res.hotelTime ?? this.hotelTime ?? '';
@@ -2403,12 +2410,15 @@ export class HotelOpsEngine extends EventEmitter {
         room.currentBookingId = bookingId;
         room.currentGuestName = booking?.guestName ?? `Guest ${bookingId}`;
 
-        let confirmedByRooms = true;
+        let confirmedByRooms = false;
         try {
-          await this.refreshRooms();
+          const verified = await this.refreshRooms();
           const freshRoom = this.rooms.get(roomId);
-          if (freshRoom && (!freshRoom.occupied || freshRoom.currentBookingId !== bookingId)) {
-            confirmedByRooms = false;
+          const formerRoomVacated = !previousRoomId || previousRoomId === roomId ||
+            (verified.has(previousRoomId) && this.rooms.get(previousRoomId)?.currentBookingId !== bookingId);
+          confirmedByRooms = verified.has(roomId) &&
+            freshRoom?.currentBookingId === bookingId && formerRoomVacated;
+          if (!confirmedByRooms && freshRoom) {
             this.recordMonitorIncident({
               category: 'room_allocation',
               type: 'unconfirmed_assign',
@@ -2422,7 +2432,7 @@ export class HotelOpsEngine extends EventEmitter {
             });
           }
         } catch {
-          // Proceed with optimistic local lock if transient readback fails
+          // Reconcile the request on the next authoritative room refresh.
         }
 
         if (!confirmedByRooms) {
@@ -2433,26 +2443,14 @@ export class HotelOpsEngine extends EventEmitter {
           };
         }
 
-        if (booking) {
-          const previousRoomId = booking.assignedRoom;
-          if (previousRoomId && previousRoomId !== roomId) {
-            const prevRoom = this.rooms.get(previousRoomId);
-            if (prevRoom && prevRoom.currentBookingId === bookingId) {
-              prevRoom.occupied = false;
-              prevRoom.currentBookingId = undefined;
-              prevRoom.currentGuestName = undefined;
-            }
-          }
-          const wasCheckedIn = booking.status === 'checked_in';
-          booking.assignedRoom = roomId;
-          booking.status = 'checked_in';
-          booking.assignmentRationale = 'Manual operator assignment';
-          booking.lastUpdatedAt = t;
-          booking.lastUpdatedSource = 'event';
-          if (!wasCheckedIn) {
-            const rem = diffHotelMinutes(t, booking.waitDeadline);
-            if (rem === null || rem >= 0) this.arrivalsWithin30m += 1;
-          }
+        booking.assignedRoom = roomId;
+        booking.status = 'checked_in';
+        booking.assignmentRationale = 'Manual operator assignment';
+        booking.lastUpdatedAt = t;
+        booking.lastUpdatedSource = 'event';
+        if (!wasCheckedIn) {
+          const rem = diffHotelMinutes(t, booking.waitDeadline);
+          if (rem === null || rem >= 0) this.arrivalsWithin30m += 1;
         }
         this.addLog('action', 'manual', `Manual assign: ${bookingId} -> room ${roomId}`);
         this.emitSnapshot();
@@ -2574,12 +2572,12 @@ export class HotelOpsEngine extends EventEmitter {
       return { ok: false, message: 'Hotel day has finished; guest replies are disabled.' };
     }
     const existing = this.messages.get(payload.message_id);
-    if (existing?.replied) {
-      return { ok: false, message: 'A reply has already been sent for this message.' };
+    const actionKey = `reply:${payload.message_id}`;
+    if (existing?.replied || this.executedActionKeys.has(actionKey) || this.isActionCoolingDown(actionKey)) {
+      return { ok: false, message: 'A reply was sent, is in progress, or is awaiting reconciliation.' };
     }
     const topics = sanitizeTopics(payload.topics);
-    const mustEscalate =
-      payload.escalate || topics.includes('refund') || topics.includes('safety');
+    const mustEscalate = topics.includes('refund') || topics.includes('safety');
     const safeText = sanitizeReplyText(payload.text, {
       isRefundRequest: topics.includes('refund'),
       isSafety: topics.includes('safety'),
@@ -2588,6 +2586,7 @@ export class HotelOpsEngine extends EventEmitter {
       ),
     });
 
+    this.executedActionKeys.add(actionKey);
     try {
       const res = await this.api.replyMessage({
         message_id: payload.message_id,
@@ -2607,7 +2606,6 @@ export class HotelOpsEngine extends EventEmitter {
         const rem = diffHotelMinutes(t, existing.slaDeadline);
         if (rem === null || rem >= 0) this.messagesWithinSla += 1;
       }
-      this.executedActionKeys.add(`reply:${payload.message_id}`);
       this.addLog(
         'action',
         'manual',
@@ -2617,6 +2615,7 @@ export class HotelOpsEngine extends EventEmitter {
       return { ok: true, message: `Reply sent for ${payload.message_id}.` };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      await this.handleMutationError(actionKey, err, `Reply to ${payload.message_id}`);
       this.addLog('error', 'manual', `Manual reply failed: ${msg}`);
       this.emitSnapshot();
       return { ok: false, message: msg };
@@ -2666,7 +2665,7 @@ export class HotelOpsEngine extends EventEmitter {
       this.actionCooldownUntil.delete(actionKey);
       return false;
     }
-    if (Date.now() < entry.wallMs) return true;
+    if (this.now() < entry.wallMs) return true;
     this.actionCooldownUntil.delete(actionKey);
     return false;
   }
@@ -2676,7 +2675,7 @@ export class HotelOpsEngine extends EventEmitter {
     this.executedActionKeys.delete(actionKey);
     this.actionCooldownUntil.set(actionKey, {
       hotelTime: untilMatch ? untilMatch[1] : undefined,
-      wallMs: Date.now() + fallbackMs,
+      wallMs: this.now() + fallbackMs,
     });
   }
 
@@ -2688,6 +2687,11 @@ export class HotelOpsEngine extends EventEmitter {
     const apiErr = err instanceof HotelApiError ? err : null;
     const msg = err instanceof Error ? err.message : String(err);
 
+    if (apiErr?.statusCode === 429) {
+      this.scheduleActionRetry(actionKey, msg, 2000);
+      return;
+    }
+
     if (apiErr?.uncertain) {
       // Do NOT blindly retry uncertain POSTs — reconcile live state first!
       this.addLog(
@@ -2696,7 +2700,7 @@ export class HotelOpsEngine extends EventEmitter {
         `Uncertain outcome for "${label}" (${msg}). Reconciling live state before retrying.`
       );
       try {
-        await this.refreshRooms();
+        const verifiedRoomIds = await this.refreshRooms();
         await this.refreshBookings(false);
         const lastErr = this.apiErrors[0];
         if (lastErr) lastErr.reconciled = true;
@@ -2706,8 +2710,7 @@ export class HotelOpsEngine extends EventEmitter {
           const [, bookingId, roomId] = actionKey.split(':');
           const room = this.rooms.get(roomId);
           const booking = this.bookings.get(bookingId);
-          const applied =
-            room?.currentBookingId === bookingId || booking?.assignedRoom === roomId;
+          const applied = verifiedRoomIds.has(roomId) && room?.currentBookingId === bookingId;
           if (applied && booking && room) {
             booking.assignedRoom = roomId;
             booking.status = 'checked_in';

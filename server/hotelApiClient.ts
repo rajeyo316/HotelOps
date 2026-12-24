@@ -92,6 +92,7 @@ export interface HotelApiClientOptions {
   timeoutMs?: number;
   maxGetRetries?: number;
   fetchImpl?: typeof fetch;
+  clock?: { now: () => number; sleep: (ms: number) => Promise<void> };
   onRequest?: (info: {
     method: string;
     path: string;
@@ -144,6 +145,7 @@ export class HotelApiClient {
   private readonly timeoutMs: number;
   private readonly maxGetRetries: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly clock: NonNullable<HotelApiClientOptions['clock']>;
   private readonly onRequest?: HotelApiClientOptions['onRequest'];
 
   private queueChain: Promise<void> = Promise.resolve();
@@ -165,6 +167,7 @@ export class HotelApiClient {
     this.timeoutMs = options.timeoutMs ?? 10000;
     this.maxGetRetries = options.maxGetRetries ?? 2;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.clock = options.clock ?? { now: Date.now, sleep };
     this.onRequest = options.onRequest;
   }
 
@@ -204,11 +207,11 @@ export class HotelApiClient {
 
     await prev;
     try {
-      const elapsed = Date.now() - this.lastDispatchMs;
+      const elapsed = this.clock.now() - this.lastDispatchMs;
       if (elapsed < this.minIntervalMs) {
-        await sleep(this.minIntervalMs - elapsed);
+        await this.clock.sleep(this.minIntervalMs - elapsed);
       }
-      this.lastDispatchMs = Date.now();
+      this.lastDispatchMs = this.clock.now();
       return await fn();
     } finally {
       release();
@@ -358,7 +361,7 @@ export class HotelApiClient {
         }
         const backoffMs =
           apiErr.statusCode === 429 ? 1200 * (attempt + 1) : 450 * (attempt + 1);
-        await sleep(backoffMs);
+        await this.clock.sleep(backoffMs);
       }
     }
 

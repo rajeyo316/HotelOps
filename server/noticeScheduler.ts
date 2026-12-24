@@ -221,7 +221,7 @@ function estimateRemainingMinutes(
 
 /**
  * Evaluates every obligation directly against live RoomState and calculates
- * exact capacity-aware remaining duration, latest feasible start time, and status
+ * a capacity-aware duration estimate, latest start time, and status
  * (accounting for 2 cleaners x 30m and 1 repair tech x 45m).
  */
 export function evaluateObligationsAgainstState(params: {
@@ -237,46 +237,44 @@ export function evaluateObligationsAgainstState(params: {
 
   // Compute aggregate serial/parallel bottleneck across all obligations in this notice
   let repairQueuedCount = 0;
-  let repairInProgressRemaining = 0;
   let cleanQueuedCount = 0;
-  let cleanInProgressRemainingMax = 0;
+  const repairInProgressRemaining = Math.max(0, ...params.rooms
+    .filter((room) => room.repairing)
+    .map((room) => estimateRemainingMinutes(room.repairExpectedFinish, SLA_MINUTES.REPAIR_DURATION, params.hotelTime)));
+  const cleanerSlots = params.rooms
+    .filter((room) => room.cleaning)
+    .map((room) => estimateRemainingMinutes(room.cleaningExpectedFinish, SLA_MINUTES.CLEANING_DURATION, params.hotelTime));
+  while (cleanerSlots.length < WORKER_CAPACITY.CLEANERS) cleanerSlots.push(0);
 
   for (const obl of params.obligations) {
     const room = roomMap.get(obl.room);
     if (!room) continue;
     if (obl.requiredConditions.includes('repaired')) {
-      if (room.repairing) {
-        repairInProgressRemaining = Math.max(
-          repairInProgressRemaining,
-          estimateRemainingMinutes(room.repairExpectedFinish, SLA_MINUTES.REPAIR_DURATION, params.hotelTime)
-        );
-      } else if (room.needsRepair || room.outOfOrder || obl.unmetConditions.includes('repaired')) {
+      if (!room.repairing && (room.needsRepair || room.outOfOrder || obl.unmetConditions.includes('repaired'))) {
         // Only count as needing repair if not already satisfied
         const alreadyDone = !room.repairing && !room.needsRepair && !room.outOfOrder && obl.status === 'satisfied';
         if (!alreadyDone) repairQueuedCount += 1;
       }
     }
-    if (obl.requiredConditions.includes('clean')) {
-      if (room.cleaning) {
-        cleanInProgressRemainingMax = Math.max(
-          cleanInProgressRemainingMax,
-          estimateRemainingMinutes(room.cleaningExpectedFinish, SLA_MINUTES.CLEANING_DURATION, params.hotelTime)
-        );
-      } else if (!room.clean) {
-        cleanQueuedCount += 1;
-      }
+    if (obl.requiredConditions.includes('clean') && !room.cleaning && (!room.clean || room.occupied)) {
+      cleanQueuedCount += 1;
     }
   }
 
   // Serial time for 1 repair tech (45m each)
-  const batchRepairMinutes =
-    repairInProgressRemaining + repairQueuedCount * SLA_MINUTES.REPAIR_DURATION;
-  // Parallel wave time for 2 cleaners (30m each)
-  const cleanWaves = Math.ceil(cleanQueuedCount / WORKER_CAPACITY.CLEANERS);
-  const batchCleanMinutes = Math.max(
-    cleanInProgressRemainingMax,
-    cleanWaves * SLA_MINUTES.CLEANING_DURATION
+  const includesActiveRepair = params.obligations.some((obligation) =>
+    obligation.requiredConditions.includes('repaired') && roomMap.get(obligation.room)?.repairing
   );
+  const batchRepairMinutes = repairQueuedCount || includesActiveRepair
+    ? repairInProgressRemaining + repairQueuedCount * SLA_MINUTES.REPAIR_DURATION
+    : 0;
+  // Parallel wave time for 2 cleaners (30m each)
+  let batchCleanMinutes = 0;
+  for (let job = 0; job < cleanQueuedCount; job++) {
+    cleanerSlots.sort((a, b) => a - b);
+    cleanerSlots[0] += SLA_MINUTES.CLEANING_DURATION;
+    batchCleanMinutes = Math.max(batchCleanMinutes, cleanerSlots[0]);
+  }
 
   // If both repair & clean are queued on the same rooms, conservative serial bound is repair + 1 clean wave;
   // otherwise parallel max(batchRepairMinutes, batchCleanMinutes).
@@ -287,7 +285,7 @@ export function evaluateObligationsAgainstState(params: {
       o.unmetConditions.includes('clean')
   );
   const batchDuration = hasBothRepairAndClean
-    ? batchRepairMinutes + Math.min(batchCleanMinutes, SLA_MINUTES.CLEANING_DURATION)
+    ? Math.max(batchCleanMinutes, batchRepairMinutes + Math.min(batchCleanMinutes, SLA_MINUTES.CLEANING_DURATION))
     : Math.max(batchRepairMinutes, batchCleanMinutes);
 
   return params.obligations.map((obl) => {
