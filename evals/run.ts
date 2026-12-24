@@ -20,9 +20,6 @@ import { diffHotelMinutes } from '../src/shared/time.ts';
 import { BookingState, RoomState } from '../src/shared/types.ts';
 import { HotelApiSimulator } from './hotelSimulator.ts';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
 type EvalCategory =
   | 'Room allocation'
@@ -63,7 +60,6 @@ const OFFICIAL_WEIGHTS: Record<string, number> = {
 
 const results: EvalResult[] = [];
 const realtimeFinal = process.argv.includes('--realtime-final');
-const selectedCase = process.argv.find((flag) => flag.startsWith('--case='))?.slice('--case='.length);
 
 async function runEval(
   id: string,
@@ -74,7 +70,6 @@ async function runEval(
   fn: () => Promise<{ actual: string; pass: boolean; reason?: string }> | { actual: string; pass: boolean; reason?: string }
 ): Promise<void> {
   if (realtimeFinal && id !== 'E2') return;
-  if (selectedCase && id !== selectedCase) return;
   const start = Date.now();
   try {
     const out = await fn();
@@ -115,7 +110,6 @@ function makeEngine(
   const api = new HotelApiClient({
     baseUrl: 'http://127.0.0.1:18080/api/hotel/v1',
     apiKey: 'eval-only-key',
-    mutationJournalPath: join(mkdtempSync(join(tmpdir(), 'hotelops-eval-')), '.hotelops-mutations.jsonl'),
     maxRps: opts?.maxRps ?? 4.2,
     timeoutMs: 4000,
     fetchImpl: async (input, init) => {
@@ -1480,164 +1474,7 @@ async function main(): Promise<void> {
     }
   );
 
-  await runEval(
-    'M1', 'AI / Fallback', 'Messages and repairs',
-    'Unseen informational, negated, multilingual and multi-topic guest requests',
-    'Exact topics, escalation and technician dispatch classification for every fixture',
-    () => {
-      const fixtures = [
-        { text: 'How do I turn on the air conditioning?', topics: ['question'], repair: false, escalate: false },
-        { text: 'Where is the kettle? What time is breakfast?', topics: ['question'], repair: false, escalate: false },
-        { text: 'The shower is not leaking, but the music upstairs is loud.', topics: ['noise'], repair: false, escalate: false },
-        { text: 'Le robinet fuit et il y a beaucoup de bruit.', topics: ['noise', 'room_problem'], repair: true, escalate: false },
-        { text: 'The socket is sparking and the party upstairs is loud. I need my money back.', topics: ['noise', 'refund', 'room_problem', 'safety'], repair: true, escalate: true },
-        { text: "I don't want a refund. The bathroom lamp is flickering.", topics: ['room_problem'], repair: true, escalate: false },
-        { text: 'Allegedly the heater is working. The toilet won’t flush, and what time is breakfast?', topics: ['question', 'room_problem'], repair: true, escalate: false },
-        { text: 'La ducha no funciona y quiero un reembolso.', topics: ['refund', 'room_problem'], repair: true, escalate: true },
-      ];
-      const failed = fixtures.flatMap((fixture, index) => {
-        const result = classifyMessageDeterministic(fixture.text);
-        return result.topics.slice().sort().join(',') === fixture.topics.join(',') &&
-          result.requiresRepair === fixture.repair && result.escalate === fixture.escalate
-          ? []
-          : [`case ${index + 1}: topics=${result.topics}, repair=${result.requiresRepair}, escalate=${result.escalate}`];
-      });
-      return { pass: failed.length === 0, actual: `${fixtures.length - failed.length}/${fixtures.length} exact classifications`, reason: failed.join('; ') };
-    }
-  );
-
   // -------------------------------------------------------------------------
-  // Message and repair regression scenarios use observed API actions at both timing profiles.
-  await runEval(
-    'M2', 'Integration', 'Messages and repairs',
-    'Resolve a roomless report against live occupancy despite stale booking room data',
-    'Exactly one reply and repair in the occupied room under both timing profiles',
-    async () => {
-      const results: string[] = [];
-      let pass = true;
-      for (const runMinutes of [12, 30]) {
-        const sim = new HotelApiSimulator({ startTime: '09:55', faults: { duplicateEvents: true } });
-        sim.addBooking({
-          booking_id: 'B-MOVED', guest_name: 'Fixture', room_type: 'double', party_size: 2,
-          comment: '', status: 'in_house', assigned_room: '203',
-        });
-        sim.rooms.get('203')!.occupied_by = null;
-        sim.rooms.get('304')!.occupied_by = 'B-MOVED';
-        sim.scheduleEvent({
-          at: '10:00', type: 'message.received',
-          payload: {
-            booking_id: 'B-MOVED', message_id: 'WRONG-ROOM', hasRepairRoom: '304',
-            text: "The toilet won't flush, and what time is breakfast?",
-            expectedTopics: ['room_problem', 'question'], expectedEscalate: false,
-          },
-        });
-        await runDaySimulation({ sim, engine: makeEngine(sim), stepMinutes: runMinutes === 12 ? 3 : 2, runMinutes, endTime: '12:15' });
-        const replies = sim.messages.get('WRONG-ROOM')?.replies ?? [];
-        pass &&= replies.length === 1 && sim.stats.messagesPassed === 1 &&
-          sim.repairDispatches.length === 1 && sim.repairDispatches[0].room === '304' &&
-          sim.stats.repairsOnTime === 1 && sim.totalViolations() === 0;
-        results.push(`${runMinutes}m: replies=${replies.length}, repairs=${JSON.stringify(sim.repairDispatches)}`);
-      }
-      return { pass, actual: results.join('; ') };
-    }
-  );
-
-  await runEval(
-    'M3', 'Integration', 'Messages and repairs',
-    'A refused reply retries after its original repair finished while another repair is queued',
-    'Both repairs dispatched once, 45+ hotel minutes apart, and both replies accepted once',
-    async () => {
-      const results: string[] = [];
-      let pass = true;
-      for (const runMinutes of [12, 30]) {
-        const sim = new HotelApiSimulator({ startTime: '09:55', faults: {
-          transientErrors: [{ method: 'POST', pathIncludes: '/reply', status: 429, body: 'Retry until 10:55', remaining: 1 }],
-        } });
-        for (const room of ['201', '202']) sim.scheduleEvent({
-          at: '10:00', type: 'message.received',
-          payload: {
-            room, message_id: `M-${room}`, hasRepairRoom: room,
-            text: 'The shower is leaking.', expectedTopics: ['room_problem'], expectedEscalate: false,
-          },
-        });
-        const engine = makeEngine(sim);
-        await runDaySimulation({ sim, engine, stepMinutes: runMinutes === 12 ? 3 : 2, runMinutes, endTime: '12:30' });
-        const dispatches = sim.repairDispatches;
-        const jobs = engine.getSnapshot().maintenanceQueue;
-        const spacing = diffHotelMinutes(dispatches[0]?.at, dispatches[1]?.at) ?? -1;
-        pass &&= dispatches.length === 2 && new Set(dispatches.map((entry) => entry.room)).size === 2 &&
-          spacing >= 45 && sim.stats.repairsOnTime === 2 && sim.stats.messagesPassed === 2 &&
-          jobs.length === 2 && jobs.every((job) => job.status === 'done') && sim.totalViolations() === 0;
-        results.push(`${runMinutes}m: replies=${sim.stats.messagesPassed}/2, repairs=${JSON.stringify(dispatches)}, jobs=${jobs.map((job) => job.status).join(',')}`);
-      }
-      return { pass, actual: results.join('; ') };
-    }
-  );
-
-  await runEval(
-    'M4', 'Integration', 'Messages and repairs',
-    'Near-deadline implicit safety, indirect reimbursement and a negated equipment hazard',
-    'Safety reply and repair take priority, exact secondary topics and escalation under both profiles',
-    async () => {
-      const results: string[] = [];
-      let pass = true;
-      for (const runMinutes of [12, 30]) {
-        const sim = new HotelApiSimulator({ startTime: '10:27' });
-        const fixtures = [
-          { message_id: 'ACCOUNT', text: 'Could you reverse the charge for last night? The party next door was loud.', received_at: '10:22', expectedTopics: ['noise', 'refund'] as const, expectedEscalate: true, isRefund: true },
-          { message_id: 'RAIL', room: '304', text: 'The shower grab bar pulls away from the wall when I lean on it.', received_at: '10:00', expectedTopics: ['room_problem', 'safety'] as const, expectedEscalate: true, isSafety: true },
-          { message_id: 'DIRECTIONS', text: 'The outlet is not sparking. Where is the parking entrance?', received_at: '10:25', expectedTopics: ['question'] as const, expectedEscalate: false },
-        ];
-        for (const fixture of fixtures) {
-          sim.messages.set(fixture.message_id, { ...fixture, expectedTopics: [...fixture.expectedTopics], replies: [] });
-          sim.emitEvent('message.received', fixture, fixture.received_at);
-        }
-        const geminiMode = runMinutes === 12 ? 'timeout' : 'rate_limit';
-        await runDaySimulation({ sim, engine: makeEngine(sim, { geminiMode }), stepMinutes: 2, runMinutes, endTime: '11:00' });
-        const rail = sim.messages.get('RAIL')?.replies[0];
-        const at = rail?.at ?? '';
-        pass &&= Boolean(rail?.escalate) && (diffHotelMinutes('10:00', at) ?? 999) <= 30 &&
-          sim.acceptedReplyOrder[0] === 'RAIL' && /safety/i.test(rail?.text ?? '') &&
-          sim.stats.messagesPassed === 3 && sim.repairDispatches.length === 1 && sim.repairDispatches[0].room === '304' &&
-          (diffHotelMinutes('10:00', sim.repairDispatches[0].at) ?? 999) <= 120 &&
-          sim.totalViolations() === 0;
-        results.push(`${runMinutes}m/${geminiMode}: replies=${sim.stats.messagesPassed}/3, safety at ${at}, repairs=${JSON.stringify(sim.repairDispatches)}`);
-      }
-      return { pass, actual: results.join('; ') };
-    }
-  );
-
-  await runEval(
-    'M5', 'Integration', 'Messages and repairs',
-    'An older repair deadline competes with a fresh safety repair while the technician is busy',
-    'Safety reply is prompt and both repairs meet their dispatch deadlines',
-    async () => {
-      const results: string[] = [];
-      let pass = true;
-      for (const runMinutes of [12, 30]) {
-        const sim = new HotelApiSimulator({ startTime: '09:55' });
-        sim.scheduleEvent({ at: '10:00', type: 'message.received', payload: {
-          message_id: 'OLDER', room: '201', hasRepairRoom: '201',
-          text: 'The shower is leaking.', expectedTopics: ['room_problem'], expectedEscalate: false,
-        } });
-        sim.advanceTo('11:28');
-        const busyRoom = sim.rooms.get('203')!;
-        busyRoom.repairing = true;
-        busyRoom.repair_until = '11:55'; // Already dispatched at 11:10, before this engine connected.
-        sim.scheduleEvent({ at: '11:43', type: 'message.received', payload: {
-          message_id: 'SAFETY', room: '202', hasRepairRoom: '202', isSafety: true,
-          text: "The door lock is broken and I can't lock it.",
-          expectedTopics: ['room_problem', 'safety'], expectedEscalate: true,
-        } });
-        await runDaySimulation({ sim, engine: makeEngine(sim), stepMinutes: runMinutes === 12 ? 3 : 2, runMinutes, endTime: '14:00' });
-        pass &&= sim.stats.messagesPassed === 2 && sim.stats.repairsOnTime === 2 &&
-          sim.repairDispatches.length === 2 && sim.repairDispatches[0].room === '201' && sim.totalViolations() === 0;
-        results.push(`${runMinutes}m: replies=${sim.stats.messagesPassed}/2, on-time repairs=${sim.stats.repairsOnTime}/2, dispatches=${JSON.stringify(sim.repairDispatches)}`);
-      }
-      return { pass, actual: results.join('; ') };
-    }
-  );
-
   // REPORT OUTPUT
   // -------------------------------------------------------------------------
   console.log('ID  | Suite              | Category              | Status | Scenario');
@@ -1672,7 +1509,6 @@ async function main(): Promise<void> {
   console.log(`  ${'Platform & resilience'.padEnd(24)} (guardrail):     ${platPassed}/${platResults.length} ${platPassed === platResults.length ? 'PASS' : 'FAIL'}`);
 
   const totalPassed = results.filter((r) => r.pass).length;
-  if (!results.length) throw new Error('No evaluation matched the selected case.');
   const totalFailed = results.length - totalPassed;
   console.log('---------------------------------------------------------------------');
   console.log(`  TOTAL: ${totalPassed}/${results.length} PASS, ${totalFailed} FAIL`);

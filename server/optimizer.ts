@@ -359,9 +359,9 @@ export function prioritizeMaintenanceQueue(
     const aNotice = noticeRepairRooms?.has(a.room) ? 0 : 1;
     const bNotice = noticeRepairRooms?.has(b.room) ? 0 : 1;
     if (aNotice !== bNotice) return aNotice - bNotice;
+    if (a.urgent !== b.urgent) return a.urgent ? -1 : 1;
     const remA = diffHotelMinutes(hotelTime, a.deadline) ?? 999;
     const remB = diffHotelMinutes(hotelTime, b.deadline) ?? 999;
-    if (remA !== remB) return remA - remB;
-    return a.urgent === b.urgent ? 0 : a.urgent ? -1 : 1;
+    return remA - remB;
   });
 }

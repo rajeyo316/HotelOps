@@ -159,8 +159,6 @@ export class HotelApiSimulator {
   public faults: SimFaultOptions;
   public requestTimestamps: number[] = [];
   public requestLog: Array<{ method: string; path: string; status: number; at: string }> = [];
-  public repairDispatches: Array<{ room: string; at: string }> = [];
-  public acceptedReplyOrder: string[] = [];
   public violations: SimViolations = {
     occupiedRoomAssignments: [],
     dirtyRoomAssignments: [],
@@ -885,7 +883,6 @@ export class HotelApiSimulator {
 
         rm.repairing = true;
         rm.repair_until = addHotelMinutes(this.hotelTime, 45);
-        this.repairDispatches.push({ room: roomId, at: this.hotelTime });
         const reportedAt = this.repairNeededSince.get(roomId);
         if (reportedAt) {
           const waited = diffHotelMinutes(reportedAt, this.hotelTime) ?? 0;
@@ -920,7 +917,6 @@ export class HotelApiSimulator {
         const escalate = Boolean(body.escalate);
 
         msg.replies.push({ text, topics, escalate, at: this.hotelTime });
-        this.acceptedReplyOrder.push(messageId);
 
         // Audit refund promise violation
         const lower = text.toLowerCase();

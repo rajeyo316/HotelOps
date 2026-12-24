@@ -6,8 +6,6 @@ Express and the CLI use the same operations engine and rate-limited API client. 
 
 The project owner reported 98/100 on Practice 3, including 17.8/20 for messages and repairs. The published pre-hardening checkout is preserved at tag `hotelops-practice-3-baseline` (`7648ccf3a84d7e13e287971319bef9efce5621fa`). The official attempt was not independently tied to a commit by an execution log.
 
-The next official practice total was also reported as 98/100. The published checkout at the start of that follow-up is preserved at `hotelops-practice-4-baseline` (`5a8ced4fce90e0c1510a597411cb52329a931e7b`). The latest two reports were available as totals only, plus the previously supplied Practice 3 breakdown. Any cause attributed to a specific official reply or repair needs the missing per-action evidence.
-
 ## CBIT assessment requirements
 
 This is the assessment brief supplied by the project owner. The portal remains authoritative for session timing and official scoring.

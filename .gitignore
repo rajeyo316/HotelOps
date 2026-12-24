@@ -9,5 +9,4 @@ logs/
 .env*
 !.env.example
 .hotelops-state*.json
-.hotelops-mutations*
 .hotelops.lock

@@ -12,8 +12,6 @@ import {
   normalizeRoomType,
   parseBookingCommentDeterministic,
 } from '../src/shared/rules.ts';
-import { parseHotelTime } from '../src/shared/time.ts';
-import { MutationJournal, mutationDigest } from './mutationJournal.ts';
 
 export const DEFAULT_HOTEL_API_BASE_URL =
   'https://ai-interview.azzurrohotels.com/api/hotel/v1';
@@ -85,18 +83,6 @@ export interface ApiRequestResult<T = Record<string, unknown>> {
   data: T;
   hotelTime: string | null;
   statusCode: number;
-  replayedAcknowledgement?: boolean;
-}
-
-interface MutationIdentity {
-  id: string;
-  conflicts: string[];
-}
-
-function journalHotelTime(raw: string | null): string | null {
-  const time = raw?.trim();
-  if (!time || !/^(?:(?:day\s*\d+\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?|\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)$/i.test(time)) return null;
-  return parseHotelTime(time).comparableMinutes === null ? null : time;
 }
 
 export interface HotelApiClientOptions {
@@ -106,7 +92,6 @@ export interface HotelApiClientOptions {
   timeoutMs?: number;
   maxGetRetries?: number;
   fetchImpl?: typeof fetch;
-  mutationJournalPath?: string;
   clock?: { now: () => number; sleep: (ms: number) => Promise<void> };
   onRequest?: (info: {
     method: string;
@@ -162,12 +147,9 @@ export class HotelApiClient {
   private readonly fetchImpl: typeof fetch;
   private readonly clock: NonNullable<HotelApiClientOptions['clock']>;
   private readonly onRequest?: HotelApiClientOptions['onRequest'];
-  private readonly mutationJournal?: MutationJournal;
-  private mutationSession = 'unidentified';
-  private lastObservedHotelTime: string | null = null;
 
   private queueChain: Promise<void> = Promise.resolve();
-  private lastDispatchMs = -Infinity;
+  private lastDispatchMs = 0;
   private totalRequests = 0;
   private totalErrors = 0;
   private writesClosed = false;
@@ -186,9 +168,8 @@ export class HotelApiClient {
     this.timeoutMs = options.timeoutMs ?? 10000;
     this.maxGetRetries = options.maxGetRetries ?? 2;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.clock = options.clock ?? { now: () => performance.now(), sleep };
+    this.clock = options.clock ?? { now: Date.now, sleep };
     this.onRequest = options.onRequest;
-    if (options.mutationJournalPath) this.mutationJournal = new MutationJournal(options.mutationJournalPath);
   }
 
   public isConfigured(): boolean {
@@ -219,66 +200,8 @@ export class HotelApiClient {
     this.writesClosed = !writable;
   }
 
-  public setMutationSession(identity: string | null): void {
-    if (identity) this.mutationSession = identity;
-  }
-
-  public getJournaledStaffRooms(
-    kind: 'clean' | 'repair',
-    rooms: Iterable<string>,
-    hotelTime: string | null,
-    duration: number
-  ): string[] {
-    if (!this.mutationJournal) return [];
-    const active = this.mutationJournal.activeConflicts(hotelTime, duration);
-    return [...rooms].filter((room) => active.has(mutationDigest(this.baseUrl, this.mutationSession, `${kind}-room:${room}`)));
-  }
-
-  public confirmRoomWrite(path: '/assign' | '/clean', id: string, hotelTime: string | null): void {
-    const verifiedTime = journalHotelTime(hotelTime);
-    if (!this.mutationJournal || !verifiedTime) return;
-    const key = mutationDigest(this.baseUrl, this.mutationSession, path, id);
-    this.mutationJournal.acknowledge(key, { hotelTime: verifiedTime, statusCode: 200, outcomeVerified: true });
-  }
-
-  /** Called only after a prior 2xx is replayed and another GET still verifies vacancy. */
-  public reopenUnappliedAssignment(
-    bookingId: string,
-    room: string,
-    sourceRoom: string | undefined,
-    receiptTime: string | null,
-    observedTime: string | null
-  ): boolean {
-    const recordedAt = journalHotelTime(receiptTime);
-    const verifiedAt = journalHotelTime(observedTime);
-    if (!this.mutationJournal || !recordedAt || !verifiedAt) return false;
-    const key = mutationDigest(this.baseUrl, this.mutationSession, '/assign', JSON.stringify([bookingId, room, sourceRoom ?? null]));
-    return this.mutationJournal.reopenUnverifiedAcknowledgement(key, recordedAt, verifiedAt);
-  }
-
-  public reconcileObservedAssignments(
-    occupied: ReadonlyArray<{ room: string; currentBookingId?: string; occupied: boolean }>,
-    hotelTime: string | null
-  ): void {
-    if (!this.mutationJournal) return;
-    const time = journalHotelTime(hotelTime);
-    if (!time) return;
-    const proofs = new Set(occupied.flatMap((room) => room.occupied && room.currentBookingId
-      ? [mutationDigest(this.baseUrl, this.mutationSession, `assign-proof:${room.currentBookingId}:${room.room}`)]
-      : []));
-    if (proofs.size) this.mutationJournal.reconcileObserved(proofs, time, 0);
-  }
-
-  public reconcileStaffCompletion(kind: 'clean' | 'repair', room: string, hotelTime: string, duration: number): void {
-    if (!this.mutationJournal) return;
-    const time = journalHotelTime(hotelTime);
-    if (!time) return;
-    const proof = mutationDigest(this.baseUrl, this.mutationSession, `${kind}-room:${room}`);
-    this.mutationJournal.reconcileObserved(new Set([proof]), time, duration);
-  }
-
   /**
-   * Serializes outbound operations, including local mutation journal claims.
+   * Serializes outbound HTTP calls and enforces minimum spacing between requests.
    */
   private async schedule<T>(fn: () => Promise<T>): Promise<T> {
     let release!: () => void;
@@ -289,6 +212,11 @@ export class HotelApiClient {
 
     await prev;
     try {
+      const elapsed = this.clock.now() - this.lastDispatchMs;
+      if (elapsed < this.minIntervalMs) {
+        await this.clock.sleep(this.minIntervalMs - elapsed);
+      }
+      this.lastDispatchMs = this.clock.now();
       return await fn();
     } finally {
       release();
@@ -298,8 +226,7 @@ export class HotelApiClient {
   private async request<T extends Record<string, unknown>>(
     method: 'GET' | 'POST',
     path: string,
-    body?: Record<string, unknown>,
-    mutation?: MutationIdentity
+    body?: Record<string, unknown>
   ): Promise<ApiRequestResult<T>> {
     if (!this.isConfigured()) {
       throw new HotelApiError({
@@ -319,22 +246,6 @@ export class HotelApiClient {
           if (method === 'POST' && this.writesClosed) {
             throw new HotelApiError({ message: 'Hotel day is over; write suppressed.', statusCode: 410, method, path });
           }
-          const journalKey = mutation && this.mutationJournal
-            ? mutationDigest(this.baseUrl, this.mutationSession, path, mutation.id)
-            : undefined;
-          if (journalKey && mutation && this.mutationJournal) {
-            const conflicts = mutation.conflicts.map((id) => mutationDigest(this.baseUrl, this.mutationSession, id));
-            const claim = this.mutationJournal.claim(journalKey, conflicts, this.lastObservedHotelTime);
-            if (claim === 'pending') {
-              throw new HotelApiError({
-                message: 'A prior matching write is unconfirmed. Verify its outcome before retrying.',
-                method, path, uncertain: true,
-              });
-            }
-            if (claim !== 'new') {
-              return { data: {} as T, ...claim, replayedAcknowledgement: true };
-            }
-          }
           this.totalRequests += 1;
           const url = `${this.baseUrl}${path}`;
           const headers: Record<string, string> = {
@@ -347,13 +258,6 @@ export class HotelApiClient {
 
           let response: Response;
           try {
-            // Pace the actual HTTP dispatch. Journal work can delay an earlier write,
-            // and timers can wake before the target boundary.
-            const earliest = this.lastDispatchMs + this.minIntervalMs + 1;
-            for (let remaining = earliest - this.clock.now(); remaining > 0; remaining = earliest - this.clock.now()) {
-              await this.clock.sleep(Math.ceil(remaining));
-            }
-            this.lastDispatchMs = this.clock.now();
             response = await this.fetchImpl(url, {
               method,
               headers,
@@ -395,17 +299,11 @@ export class HotelApiClient {
           }
 
           const hotelTime = extractHotelTime(parsed);
-          const verifiedTime = journalHotelTime(hotelTime);
-          if (verifiedTime) this.lastObservedHotelTime = verifiedTime;
 
           if (!response.ok) {
             if (response.status === 410) this.writesClosed = true;
             const errDetail = extractErrorMessage(parsed, rawText, response.status);
             const sanitized = sanitizeSecret(errDetail, this.apiKey);
-            if (journalKey && response.status >= 400 && response.status < 500 && response.status !== 408 &&
-                !(path === '/reply' && response.status === 409 && /already.*repl/i.test(sanitized))) {
-              this.mutationJournal?.reject(journalKey);
-            }
             const kind = classifyApiFailure(response.status, sanitized);
             if (kind !== 'inactive_day') {
               this.totalErrors += 1;
@@ -432,15 +330,6 @@ export class HotelApiClient {
             });
           }
 
-          if (journalKey) {
-            if (!verifiedTime || parsed.ok === false || parsed.success === false) {
-              throw new HotelApiError({
-                message: 'The write response did not provide a verifiable acknowledgement. Outcome needs review.',
-                method, path, uncertain: true,
-              });
-            }
-            this.mutationJournal?.acknowledge(journalKey, { statusCode: response.status, hotelTime: verifiedTime });
-          }
           this.onRequest?.({
             method,
             path,
@@ -588,26 +477,23 @@ export class HotelApiClient {
 
   // --- Documented POST Endpoints ---
 
-  public assignRoom(bookingId: string, room: string, sourceRoom?: string) {
+  public assignRoom(bookingId: string, room: string) {
     return this.request<Record<string, unknown>>('POST', '/assign', {
       booking_id: String(bookingId),
       room: String(room),
-    }, {
-      id: JSON.stringify([bookingId, room, sourceRoom ?? null]),
-      conflicts: [`assign-booking:${bookingId}`, `assign-room:${room}`, `assign-proof:${bookingId}:${room}`],
     });
   }
 
-  public cleanRoom(room: string, dirtySince?: string) {
+  public cleanRoom(room: string) {
     return this.request<Record<string, unknown>>('POST', '/clean', {
       room: String(room),
-    }, { id: JSON.stringify([room, dirtySince ?? null]), conflicts: [`clean-room:${room}`] });
+    });
   }
 
-  public repairRoom(room: string, reportId?: string) {
+  public repairRoom(room: string) {
     return this.request<Record<string, unknown>>('POST', '/repair', {
       room: String(room),
-    }, { id: JSON.stringify([room, reportId ?? null]), conflicts: [`repair-room:${room}`] });
+    });
   }
 
   public replyMessage(payload: {
@@ -621,7 +507,7 @@ export class HotelApiClient {
       text: String(payload.text),
       topics: payload.topics,
       escalate: Boolean(payload.escalate),
-    }, { id: String(payload.message_id), conflicts: [] });
+    });
   }
 }
 
