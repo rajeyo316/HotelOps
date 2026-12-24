@@ -1,5 +1,11 @@
 # Development status
 
+## After the 96/100 practice
+
+- Messages and repairs fell to 16.3/20, with the other categories reported at 80/80. Both prior runs totaled 98/100. The rollback tag `hotelops-practice-4-baseline` is preserved. No official message IDs, accepted reply payloads, hotel-time repair records or API errors were supplied, so these changes address independently verified defects only.
+- Roomless repair reports now resolve through a unique live occupancy match. Reports retain the original hotel-time deadline, and a reply retry cannot recreate a completed maintenance job. A stale repair completion cannot clear a later dispatch early.
+- Ordinary repairs use earliest dispatch deadline, then safety urgency on ties. Notice precedence and the shared four-request-per-second limiter are unchanged. Clearly identified safety replies near their cutoff use the deterministic path without waiting on Gemini. Targeted fixtures cover indirect hazards, charge reversal, passive refund promises and negation.
+
 ## After the repeated 98/100 practice
 
 - The previous published implementation is tagged `hotelops-practice-4-baseline`. Both latest totals were confirmed as 98/100. No new message/repair breakdown, API traces or execution logs were supplied, so a recurring official defect could not be attributed.

@@ -64,6 +64,23 @@ Executed `npm run eval -- --realtime-final` to completion on both the rollback c
 
 The limiter measured from before the synchronous journal operation and could also dispatch after a timer woke early. It now rechecks a monotonic deadline and measures from immediately before HTTP dispatch, with a one-millisecond margin. The final timing change is verified separately by the simulated early-wake test, a real-clock burst with 25 journaled writes, and the full accelerated suite. A second 30-minute run after this narrow fix was not completed during this release.
 
+## 96/100 practice follow-up
+
+The owner reported Practice 5 at **96/100**. Rooms, requests, cleaning and notices totaled **80/80**, with messages and repairs at **16.3/20**. Practice 3 had **17.8/20** in that category. Practice 4 had a reported 98/100 total and no category breakdown. The local checkout, supplied material and repository issues contained no official per-message logs or API traces. The score delta cannot establish whether a code change, a scenario change or a service failure caused any specific official deduction.
+
+New replay fixtures reproduced the following failures before fixes, on the 96/100 investigation checkout `b173424`. These are local reproductions, not reconstructions of the unavailable official messages.
+
+| Fixture | Before | Targeted retest |
+| --- | --- | --- |
+| M2, stale booking after a room move | Repair sent to room 203 instead of live occupied room 304 on both profiles | Room 304 repaired at 10:01 and exactly one accepted reply on both profiles |
+| M3, reply gets HTTP 429 and retries after repair finished | Two accepted repair dispatches but three local jobs, including a falsely reopened job | Two dispatches and exactly two completed jobs on both profiles |
+| M4, near-deadline implicit hazard, reversal request and negated hazard | 0/3 exact replies and no repair on either profile | 3/3 exact replies, safety first at 10:27 and room 304 repair dispatched |
+| M5, earlier repair deadline competes with a fresh safety report | 1/2 on-time dispatches on both profiles | 2/2 on-time dispatches on both profiles; the older job started at 11:55 and 11:56 |
+
+The focused tests also reproduce a stale completion making a newer repair appear done, and a passive promise to credit a guest card surviving reply sanitization. Tests use independent expected topics, real simulated POST payloads, accepted reply order, hotel timestamps, and dispatch history. The 12- and 30-minute profiles are accelerated. Live Gemini latency, polling saturation under official conditions and official scoring remain unverified.
+
+Validation passed 47/47 tests, 34/34 Evals, 24/24 seeded days, 128/128 allocation-oracle comparisons, 2/2 dashboard smoke tests, TypeScript and the production build. The seeded worst case had zero recorded violations and a peak of four requests per second. The real-clock limiter test also peaked at four across 25 journaled writes.
+
 ## Final-readiness additions
 
 Final checkpoint on Windows: **42/42** unit and regression tests, **29/29** Evals, **2/2** dashboard smoke tests, TypeScript check and production build passed. No official session or credentialed probe was run. The preflight command correctly rejected missing credentials and the combination of `--preflight` and `--auto`.

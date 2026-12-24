@@ -315,6 +315,7 @@ export class GeminiHotelService {
     repairDispatched: boolean;
     repairQueued: boolean;
     roomStatusSummary?: string;
+    preferDeterministic?: boolean;
   }): Promise<{
     topics: MessageTopic[];
     escalate: boolean;
@@ -326,7 +327,7 @@ export class GeminiHotelService {
   }> {
     const det = classifyMessageDeterministic(params.text);
 
-    if (this.useFallback()) {
+    if (params.preferDeterministic || this.useFallback()) {
       const reply = buildDeterministicReply(det.topics, {
         guestName: params.guestName,
         room: params.room,

@@ -727,6 +727,7 @@ export function classifyMessageDeterministic(text: string): {
   const safetyText = lower
     .replace(/\b(?:no one|nobody)\s+(?:was|is|got)\s+(?:hurt|injured)\b/g, '')
     .replace(/\b(?:no|there (?:is|was) no)\s+(?:smoke|fire|injury|bleeding)\b/g, '')
+    .replace(/\b(?:isn't|is not|wasn't|was not|not)\s+(?:sparking|smoking|burning)\b/g, '')
     .replace(/\bwhere (?:is|are) (?:the )?fire exits?\b/g, '');
   const refundText = lower.replace(
     /\b(?:don['’]t|do not|didn['’]t|did not)\s+(?:want|need|request|ask for)\s+(?:(?:a|the|any)\s+)?(?:refund|reimbursement|money back)\b/g,
@@ -737,7 +738,7 @@ export function classifyMessageDeterministic(text: string): {
   if (
     /\b(smoke|fire|burning|gas smell|gas leak|alarm|sparks|sparking|electrical shock|electric shock|shocked|injury|injured|hurt|bleeding|chest pain|allergic|can't breathe|cannot breathe|unconscious|medical|ambulance|emergency|slip|slipped|stair.*slip|wet floor|fall|fell|broken glass|glass shard|sharp edge|fire exit|lock broken|can't lock|cannot lock|unsafe|intruder|threat|mold|carbon monoxide|flooding|flood|leak near outlet|exposed wire|humo|fuego|incendio|olor a quemado|herido|lesi[oó]n|emergencia|peligro|fum[eé]e|incendie|br[uû]l[eé]|rauch|feuer|notfall|verletzt|fumo|fuoco|emergenza)\b/.test(
       safetyText
-    )
+    ) || /\b(?:grab bar|grab rail|handrail|railing)\b[^.!?;]{0,35}\b(?:pulls away|comes away|gives way|has come loose)\b/.test(safetyText)
   ) {
     topics.add('safety');
     escalationReasons.push('Potential safety hazard or risk of injury');
@@ -747,7 +748,7 @@ export function classifyMessageDeterministic(text: string): {
   if (
     /\b(refund|money back|want my money|get my money|give me my money|reimburse|reimbursement|full reimbursement|chargeback|compensation|free night|comp my stay|discount back|partial refund|full refund|overcharged|waive the charge|waive the bill|waive the fee|take it off my bill|credit my card|billing error|reembolso|devolver(?:\s+el)?\s+dinero|devoluci[oó]n|remboursement|erstattung|r[uü]ckerstattung|rimborso)\b/.test(
       refundText
-    )
+    ) || /\b(?:reverse|remove)\s+(?:the|that|this)\s+(?:charge|payment)\b/.test(refundText)
   ) {
     topics.add('refund');
     escalationReasons.push('Guest requested a refund or financial reimbursement');
@@ -760,7 +761,9 @@ export function classifyMessageDeterministic(text: string): {
   const equipment = /\b(shower|toilet|sink|faucet|tap|drain|air conditioning|aircon|a\/c|ac|heating|heater|thermostat|tv|television|lamp|bulb|light|socket|outlet|wire|wiring|lock|handle|door|window|rail|fan|kettle|fridge|refrigerator|hairdryer|safe|bed|chair|curtain|wifi router|ducha|aire acondicionado|calefacci[oó]n|inodoro|v[aá]ter|lavabo|grifo|enchufe|l[aá]mpara|bombilla|cerradura|douche|robinet|dusche|doccia)\b/;
   const failure = /\b(broken|not working|doesn't work|does not work|stopped working|won't (?:flush|drain|cool|heat|lock|turn on|stop running|open|close)|stuck|leaking|leak|dripping|clogged|blocked|flicker|flickering|sparks|sparking|burning|loose|running toilet|noisy fan|out of order|no funciona|funciona mal|arreglar(?:la|lo)?|poca agua|fuga|gotera|rota|roto|ne marche pas|ne fonctionne pas|r[eé]parer|fuit|fuite|funktioniert nicht|kaputt|reparieren|non funziona|riparare)\b/;
   const directFault = /\b(no hot water|cold water only|sin agua caliente|light out|exposed wire|exposed wiring)\b/;
-  if (directFault.test(faultText) || (equipment.test(faultText) && failure.test(faultText))) {
+  const unstableSupport = /\b(?:grab bar|grab rail|handrail|railing)\b[^.!?;]{0,35}\b(?:pulls away|comes away|gives way|has come loose)\b/;
+  if (directFault.test(faultText) || unstableSupport.test(faultText) ||
+      faultText.split(/[.!?;]/).some((clause) => equipment.test(clause) && failure.test(clause))) {
     topics.add('room_problem');
     requiresRepair = true;
     repairIssue = extractShortIssue(text);
@@ -874,9 +877,12 @@ export function sanitizeReplyText(
 
   // Strip/replace accidental refund promises (English + Spanish)
   const promiseRegex = /\b((?:we|i)\s+(?:will|shall|can)\s+(?:refund|reimburse)(?:\s+you)?|(?:we|i)['’]ll\s+(?:refund|reimburse)(?:\s+you)?|(?:the\s+)?manager\s+(?:has\s+)?(?:already\s+)?approved\s+(?:a\s+|your\s+)?(?:full\s+|partial\s+)?refund|we(?:'ve| have| will)?\s+(?:approved|issued|processed|guaranteed|given|grant(?:ed)?|send(?:ing)?)\s+(?:you\s+)?(?:a\s+|your\s+)?(?:full\s+|partial\s+)?refund|your refund is approved|you will (?:definitely )?receive a refund|i promise (?:a )?refund|hemos aprobado (?:tu |su )?reembolso|reembolso aprobado|le devolveremos (?:el |su )?dinero)\b/i;
-  if (promiseRegex.test(clean)) {
+  const passiveCredit = /\b(?:(?:your|the) (?:card|account) (?:will|shall) be credited|(?:the|your) (?:charge|payment) (?:will|shall) be (?:reversed|removed|waived))\b/i;
+  if (promiseRegex.test(clean) || passiveCredit.test(clean)) {
     // Drop entire affected sentences so the remaining amount or guarantee cannot read as a promise.
-    clean = clean.split(/(?<=[.!?])\s+/).filter((sentence) => !promiseRegex.test(sentence)).join(' ');
+    clean = clean.split(/(?<=[.!?])\s+/)
+      .filter((sentence) => !promiseRegex.test(sentence) && !passiveCredit.test(sentence))
+      .join(' ');
     if (!clean) clean = 'Thank you for bringing this to our attention.';
   }
 
