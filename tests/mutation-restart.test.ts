@@ -88,6 +88,7 @@ test('Process restart reconciles acknowledged writes and defers ambiguous ones a
       await assert.rejects(observer.assignRoom('B2', '203'), /unconfirmed/);
       observer.reconcileObservedAssignments([{ room: '203', currentBookingId: 'B1', occupied: true }], '10:05');
       assert.equal((await observer.assignRoom('B1', '203')).replayedAcknowledgement, true);
+      assert.equal(observer.reopenUnappliedAssignment('B1', '203', undefined, '10:05', '10:15'), false);
       assert.equal(writes.get(path), 1);
     }
     if (path === '/repair') {

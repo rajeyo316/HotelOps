@@ -5,6 +5,7 @@ import { diffHotelMinutes } from '../src/shared/time.ts';
 export interface MutationReceipt {
   statusCode: number;
   hotelTime: string | null;
+  outcomeVerified?: boolean;
 }
 
 type Entry =
@@ -46,6 +47,18 @@ export class MutationJournal {
     this.exclusively(() => this.append({ key, state: 'rejected' }));
   }
 
+  public reopenUnverifiedAcknowledgement(key: string, recordedAt: string, observedAt: string): boolean {
+    return this.exclusively(() => {
+      const previous = this.readEntries().get(key);
+      if (previous?.state !== 'acknowledged' || previous.receipt.outcomeVerified ||
+          previous.receipt.hotelTime !== recordedAt || (diffHotelMinutes(recordedAt, observedAt) ?? -1) < 3) {
+        return false;
+      }
+      this.append({ key, state: 'rejected' });
+      return true;
+    });
+  }
+
   public activeConflicts(hotelTime: string | null, duration: number): Set<string> {
     const active = new Set<string>();
     for (const entry of this.readEntries().values()) {
@@ -58,9 +71,12 @@ export class MutationJournal {
   }
 
   public reconcileObserved(proofs: ReadonlySet<string>, observedAt: string, minimumElapsed: number): void {
-    const confirmed = (entry: Entry): entry is Extract<Entry, { state: 'pending' }> => {
-      if (entry.state !== 'pending' || !entry.conflicts.some((key) => proofs.has(key))) return false;
-      const elapsed = diffHotelMinutes(entry.hotelTime, observedAt);
+    const confirmed = (entry: Entry): entry is Exclude<Entry, { state: 'rejected' }> => {
+      if (entry.state === 'rejected' ||
+          (entry.state === 'acknowledged' && (minimumElapsed !== 0 || entry.receipt.outcomeVerified)) ||
+          !entry.conflicts.some((key) => proofs.has(key))) return false;
+      const started = entry.state === 'pending' ? entry.hotelTime : entry.receipt.hotelTime;
+      const elapsed = diffHotelMinutes(started, observedAt);
       return elapsed !== null && elapsed >= minimumElapsed;
     };
     if (![...this.readEntries().values()].some(confirmed)) return;
@@ -70,7 +86,12 @@ export class MutationJournal {
         this.append({
           key: entry.key,
           state: 'acknowledged',
-          receipt: { statusCode: 200, hotelTime: minimumElapsed === 0 ? observedAt : entry.hotelTime },
+          receipt: {
+            statusCode: 200,
+            hotelTime: entry.state === 'acknowledged' ? entry.receipt.hotelTime
+              : minimumElapsed === 0 ? observedAt : entry.hotelTime,
+            outcomeVerified: true,
+          },
           conflicts: entry.conflicts,
         });
       }

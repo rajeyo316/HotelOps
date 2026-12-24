@@ -63,9 +63,7 @@ const OFFICIAL_WEIGHTS: Record<string, number> = {
 
 const results: EvalResult[] = [];
 const realtimeFinal = process.argv.includes('--realtime-final');
-const realtimeJournalPath = realtimeFinal
-  ? join(mkdtempSync(join(tmpdir(), 'hotelops-final-eval-')), '.hotelops-mutations.jsonl')
-  : undefined;
+const selectedCase = process.argv.find((flag) => flag.startsWith('--case='))?.slice('--case='.length);
 
 async function runEval(
   id: string,
@@ -76,6 +74,7 @@ async function runEval(
   fn: () => Promise<{ actual: string; pass: boolean; reason?: string }> | { actual: string; pass: boolean; reason?: string }
 ): Promise<void> {
   if (realtimeFinal && id !== 'E2') return;
+  if (selectedCase && id !== selectedCase) return;
   const start = Date.now();
   try {
     const out = await fn();
@@ -116,7 +115,7 @@ function makeEngine(
   const api = new HotelApiClient({
     baseUrl: 'http://127.0.0.1:18080/api/hotel/v1',
     apiKey: 'eval-only-key',
-    mutationJournalPath: realtimeJournalPath,
+    mutationJournalPath: join(mkdtempSync(join(tmpdir(), 'hotelops-eval-')), '.hotelops-mutations.jsonl'),
     maxRps: opts?.maxRps ?? 4.2,
     timeoutMs: 4000,
     fetchImpl: async (input, init) => {
@@ -1542,6 +1541,7 @@ async function main(): Promise<void> {
   console.log(`  ${'Platform & resilience'.padEnd(24)} (guardrail):     ${platPassed}/${platResults.length} ${platPassed === platResults.length ? 'PASS' : 'FAIL'}`);
 
   const totalPassed = results.filter((r) => r.pass).length;
+  if (!results.length) throw new Error('No evaluation matched the selected case.');
   const totalFailed = results.length - totalPassed;
   console.log('---------------------------------------------------------------------');
   console.log(`  TOTAL: ${totalPassed}/${results.length} PASS, ${totalFailed} FAIL`);

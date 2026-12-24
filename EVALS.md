@@ -54,6 +54,8 @@ Practice 4 was also reported at **98/100**. Its category breakdown and operation
 
 The candidate passed type checking and the production build. Its original 29 Evals also passed. The new message fixtures exposed false equipment dispatches, a missed room problem on a safety complaint, and missed French and curly-apostrophe repair phrasing. These are independent local defects. The official data does not identify which of them, if any, cost practice points.
 
+The automated scenario suite now uses the same persistent journal as production. Enabling it initially regressed I2, where an assignment returned HTTP 200 without appearing in room inventory. The journal treated the HTTP acknowledgement as final. The fix keeps verified occupancy authoritative and only reopens an unverified acknowledgement when room inventory still proves vacancy on a later readback. With the journal enabled, I2 passed with two attempts, the guest in room 203 and zero violations. All 30 journaled Evals passed, including all 24 seeded days with zero violations in the worst day and a peak of four requests per second.
+
 The restart test uses a real loopback HTTP fixture and kills a worker after receiving each kind of POST. Inspected states cover responses lost after application, a clean request interrupted before application, saved acknowledgements, authentic assignment readback, too-early versus valid repair completion, and a new session reusing the same message ID. None of the ambiguous operations was repeated or claimed complete on restart. A request interrupted before application remains visibly unconfirmed because the API cannot prove a safe retry in every case.
 
 ## Final-readiness additions

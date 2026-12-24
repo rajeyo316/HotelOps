@@ -238,7 +238,22 @@ export class HotelApiClient {
     const verifiedTime = journalHotelTime(hotelTime);
     if (!this.mutationJournal || !verifiedTime) return;
     const key = mutationDigest(this.baseUrl, this.mutationSession, path, id);
-    this.mutationJournal.acknowledge(key, { hotelTime: verifiedTime, statusCode: 200 });
+    this.mutationJournal.acknowledge(key, { hotelTime: verifiedTime, statusCode: 200, outcomeVerified: true });
+  }
+
+  /** Called only after a prior 2xx is replayed and another GET still verifies vacancy. */
+  public reopenUnappliedAssignment(
+    bookingId: string,
+    room: string,
+    sourceRoom: string | undefined,
+    receiptTime: string | null,
+    observedTime: string | null
+  ): boolean {
+    const recordedAt = journalHotelTime(receiptTime);
+    const verifiedAt = journalHotelTime(observedTime);
+    if (!this.mutationJournal || !recordedAt || !verifiedAt) return false;
+    const key = mutationDigest(this.baseUrl, this.mutationSession, '/assign', JSON.stringify([bookingId, room, sourceRoom ?? null]));
+    return this.mutationJournal.reopenUnverifiedAcknowledgement(key, recordedAt, verifiedAt);
   }
 
   public reconcileObservedAssignments(

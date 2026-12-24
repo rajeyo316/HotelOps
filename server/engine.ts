@@ -1600,6 +1600,11 @@ export class HotelOpsEngine extends EventEmitter {
             verifiedRoomIds = await this.refreshRooms();
             const freshRoom = this.rooms.get(room.room);
             confirmedByRooms = verifiedRoomIds.has(room.room) && freshRoom?.currentBookingId === booking.bookingId;
+            if (res.replayedAcknowledgement && verifiedRoomIds.has(room.room) && freshRoom &&
+                !freshRoom.occupied && freshRoom.clean && !freshRoom.cleaning &&
+                booking.status === 'arrived' && !booking.assignedRoom) {
+              this.api.reopenUnappliedAssignment(booking.bookingId, room.room, undefined, res.hotelTime, this.hotelTime);
+            }
             if (!confirmedByRooms && freshRoom) {
               this.recordMonitorIncident({
                 category: 'room_allocation',
@@ -2439,6 +2444,13 @@ export class HotelOpsEngine extends EventEmitter {
             (verified.has(previousRoomId) && this.rooms.get(previousRoomId)?.currentBookingId !== bookingId);
           confirmedByRooms = verified.has(roomId) &&
             freshRoom?.currentBookingId === bookingId && formerRoomVacated;
+          const stillAtSource = previousRoomId && verified.has(previousRoomId) &&
+            this.rooms.get(previousRoomId)?.currentBookingId === bookingId;
+          if (res.replayedAcknowledgement && verified.has(roomId) && freshRoom &&
+              !freshRoom.occupied && freshRoom.clean && !freshRoom.cleaning &&
+              (stillAtSource || (booking.status === 'arrived' && !booking.assignedRoom))) {
+            this.api.reopenUnappliedAssignment(bookingId, roomId, previousRoomId, res.hotelTime, this.hotelTime);
+          }
           if (!confirmedByRooms && freshRoom) {
             this.recordMonitorIncident({
               category: 'room_allocation',
