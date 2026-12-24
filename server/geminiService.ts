@@ -10,6 +10,7 @@ import {
 import {
   buildDeterministicReply,
   classifyMessageDeterministic,
+  mergeBookingRequirements,
   parseBookingCommentDeterministic,
   sanitizeReplyText,
   sanitizeTopics,
@@ -58,7 +59,7 @@ export class GeminiHotelService {
     }) => void;
   }) {
     const apiKey = (options?.apiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
-    this.timeoutMs = options?.timeoutMs ?? 15000;
+    this.timeoutMs = options?.timeoutMs ?? 7500;
     this.onError = options?.onError;
     this.client = apiKey
       ? new GoogleGenAI({
@@ -154,6 +155,11 @@ export class GeminiHotelService {
         properties: {
           stepFreeRequired: { type: 'boolean' },
           mandatoryFloor: { type: 'integer' },
+          requiredFloor: { type: 'integer' },
+          minFloor: { type: 'integer' },
+          maxFloor: { type: 'integer' },
+          allowedFloors: { type: 'array', items: { type: 'integer' } },
+          excludedFloors: { type: 'array', items: { type: 'integer' } },
           preferredFloors: { type: 'array', items: { type: 'integer' } },
           avoidFloors: { type: 'array', items: { type: 'integer' } },
           mandatoryMinRoomType: {
@@ -191,6 +197,11 @@ export class GeminiHotelService {
       const result = await this.runStructuredJson<{
         stepFreeRequired: boolean;
         mandatoryFloor?: number | null;
+        requiredFloor?: number | null;
+        minFloor?: number | null;
+        maxFloor?: number | null;
+        allowedFloors?: number[] | null;
+        excludedFloors?: number[];
         preferredFloors: number[];
         avoidFloors: number[];
         mandatoryMinRoomType: 'none' | 'single' | 'double' | 'family';
@@ -207,7 +218,12 @@ export class GeminiHotelService {
       }>(
         'You analyze hotel booking comments for a 20-room property (Floors 1-4; rooms x01/x02 single, x03/x04 double, x05 family). ' +
           'Step-free/wheelchair/mobility/no-stairs requirements MUST set stepFreeRequired=true (Floor 1 only). ' +
-          'Distinguish mandatory requirements from optional preferences. ' +
+          'Extract ENFORCEABLE floor constraints strictly: ' +
+          '"floor 3 or higher" / "at least third floor" / "higher floors only" -> minFloor=3; ' +
+          '"nothing above second floor" / "second floor or below" / "scared of heights" -> maxFloor=2; ' +
+          '"ground floor only" / "floor 4 only" -> requiredFloor=1 or 4; ' +
+          '"avoid floor X" / "not floor X" -> excludedFloors=[X]. ' +
+          'NEVER downgrade an explicit minimum/maximum/excluded floor requirement into preferredFloors only. ' +
           'NEVER invent room attributes (e.g., sea view, balcony, jacuzzi); place unsupported requests in unsupportedRequests. ' +
           'Only reference rooms 101-105, 201-205, 301-305, 401-405.',
         `Booking requested type: ${context?.requestedType ?? 'unknown'}, party size: ${context?.partySize ?? 1}.\nComment: "${comment}"`,
@@ -218,74 +234,53 @@ export class GeminiHotelService {
         ['101', '102', '103', '104', '105', '201', '202', '203', '204', '205', '301', '302', '303', '304', '305', '401', '402', '403', '404', '405']
       );
 
-      const mandatoryFloor =
-        result.mandatoryFloor && result.mandatoryFloor >= 1 && result.mandatoryFloor <= 4
-          ? result.mandatoryFloor
-          : deterministic.mandatoryFloor;
+      const clampFloor = (f: number | null | undefined): number | null =>
+        typeof f === 'number' && f >= 1 && f <= 4 ? Math.round(f) : null;
 
-      const sizeRank: Record<string, number> = { none: 0, single: 1, double: 2, family: 3 };
-      const geminiMin =
-        result.mandatoryMinRoomType && result.mandatoryMinRoomType !== 'none'
-          ? result.mandatoryMinRoomType
-          : null;
-      const detMin = deterministic.mandatoryMinRoomType;
-      const minType =
-        (sizeRank[geminiMin ?? 'none'] >= sizeRank[detMin ?? 'none'] ? geminiMin : detMin) ??
-        null;
-
-      const preferredRoom =
-        result.preferExactRoom && validRoomSet.has(result.preferExactRoom)
-          ? result.preferExactRoom
-          : deterministic.preferExactRoom;
-
-      return {
+      const geminiParsed: ParsedBookingRequirements = {
         rawComment: comment,
         source: 'gemini',
-        // Union critical mandatory flags so Gemini + deterministic stay safe
-        stepFreeRequired: result.stepFreeRequired || deterministic.stepFreeRequired,
-        mandatoryFloor,
-        preferredFloors: [
+        stepFreeRequired: Boolean(result.stepFreeRequired),
+        mandatoryFloor: clampFloor(result.requiredFloor ?? result.mandatoryFloor),
+        requiredFloor: clampFloor(result.requiredFloor ?? result.mandatoryFloor),
+        minFloor: clampFloor(result.minFloor),
+        maxFloor: clampFloor(result.maxFloor),
+        allowedFloors: Array.isArray(result.allowedFloors)
+          ? result.allowedFloors.filter((f) => f >= 1 && f <= 4)
+          : null,
+        excludedFloors: [
           ...new Set([
-            ...(result.preferredFloors ?? []).filter((f) => f >= 1 && f <= 4),
-            ...deterministic.preferredFloors,
-          ]),
-        ],
-        avoidFloors: [
-          ...new Set([
+            ...(result.excludedFloors ?? []).filter((f) => f >= 1 && f <= 4),
             ...(result.avoidFloors ?? []).filter((f) => f >= 1 && f <= 4),
-            ...deterministic.avoidFloors,
           ]),
         ],
-        mandatoryMinRoomType: minType,
-        preferQuiet: Boolean(result.preferQuiet || deterministic.preferQuiet),
-        preferHighFloor: Boolean(result.preferHighFloor || deterministic.preferHighFloor),
-        preferLowFloor: Boolean(result.preferLowFloor || deterministic.preferLowFloor),
-        preferNearElevator: Boolean(
-          result.preferNearElevator || deterministic.preferNearElevator
-        ),
-        preferAwayFromElevator: Boolean(
-          result.preferAwayFromElevator || deterministic.preferAwayFromElevator
-        ),
-        preferExactRoom: preferredRoom,
-        avoidRooms: [
-          ...new Set([
-            ...(result.avoidRooms ?? []).filter((r) => validRoomSet.has(r)),
-            ...deterministic.avoidRooms,
-          ]),
-        ],
+        preferredFloors: (result.preferredFloors ?? []).filter((f) => f >= 1 && f <= 4),
+        avoidFloors: (result.avoidFloors ?? []).filter((f) => f >= 1 && f <= 4),
+        mandatoryMinRoomType:
+          result.mandatoryMinRoomType && result.mandatoryMinRoomType !== 'none'
+            ? result.mandatoryMinRoomType
+            : null,
+        preferQuiet: Boolean(result.preferQuiet),
+        preferHighFloor: Boolean(result.preferHighFloor),
+        preferLowFloor: Boolean(result.preferLowFloor),
+        preferNearElevator: Boolean(result.preferNearElevator),
+        preferAwayFromElevator: Boolean(result.preferAwayFromElevator),
+        preferExactRoom:
+          result.preferExactRoom && validRoomSet.has(result.preferExactRoom)
+            ? result.preferExactRoom
+            : null,
+        avoidRooms: (result.avoidRooms ?? []).filter((r) => validRoomSet.has(r)),
         adjacentGroupKey: deterministic.adjacentGroupKey,
         notes: result.notes?.length ? result.notes.slice(0, 6) : deterministic.notes,
-        unsupportedRequests: [
-          ...new Set([
-            ...(result.unsupportedRequests ?? []),
-            ...deterministic.unsupportedRequests,
-          ]),
-        ],
+        unsupportedRequests: result.unsupportedRequests ?? [],
         confidence:
           typeof result.confidence === 'number'
             ? Math.max(0, Math.min(1, result.confidence))
             : 0.85,
       };
+
+      // Conservatively union Gemini + deterministic so NEITHER can drop a mandatory floor, accessibility, or room-size constraint
+      return mergeBookingRequirements(deterministic, geminiParsed);
     } catch (err) {
       this.handleGeminiError('analyzeBookingComment', err);
       return deterministic;
@@ -726,14 +721,14 @@ export function interpretNoticeDeterministic(
   const proposedActions: NoticeInterpretationResult['proposedActions'] = [];
 
   const isClosureOrRestriction =
-    /\b(closed|out of service|unavailable|cannot be used|do not assign|avoid assigning|blocked|shut down|shutdown|no longer available|water shut|power out|leak|unsafe|quarantine|must be empty|keep empty|stay empty|empty and clean|need to be moved|needs to be moved|must be moved|vacate|vacated|safety inspector|safety inspection)\b/.test(
+    /\b(closed|out of service|unavailable|cannot be used|do not assign|avoid assigning|blocked|shut down|shutdown|no longer available|water shut|power out|leak|unsafe|quarantine|must be empty|keep empty|stay empty|empty and clean|must be ready|ready for|prepare|need to be moved|needs to be moved|must be moved|vacate|vacated|relocat\w*|reserve\w*|hold\b|safety inspector|safety inspection|inspection)\b/.test(
       lower
     );
 
   const isReopen = /\b(reopen|available again|back in service|cleared|resolved)\b/.test(lower);
-  const needsClean = /\b(clean|deep clean|sanitize|housekeeping|inspection prep|vip ready)\b/.test(lower);
+  const needsClean = /\b(clean|deep clean|sanitize|housekeeping|inspection prep|vip ready|ready|prepared|prepare|turnover|turn over|spotless|fresh|safety inspector|safety inspection)\b/.test(lower);
   const needsRepair =
-    /\b(repair|maintenance|technician|fix|broken)\b/.test(lower) ||
+    /\b(repair|maintenance|technician|fix|fixed|broken|defect|fault|leak\w*|plumbing|electrical|wiring|boiler|hvac|heating|aircon|air conditioning|out of order)\b/.test(lower) ||
     /\b(maintenance|boiler|plumbing|electrical|hvac|elevator|lift|equipment)\s+inspect/.test(lower);
 
   if (isClosureOrRestriction && affectedRooms.size > 0) {

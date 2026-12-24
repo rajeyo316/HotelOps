@@ -92,6 +92,16 @@ export interface ParsedBookingRequirements {
   source: 'gemini' | 'deterministic' | 'none';
   stepFreeRequired: boolean;
   mandatoryFloor: number | null;
+  /** Enforceable lower floor bound (e.g. "floor 3 or higher" -> 3) */
+  minFloor: number | null;
+  /** Enforceable upper floor bound (e.g. "nothing above second floor" -> 2) */
+  maxFloor: number | null;
+  /** Enforceable exact floor requirement (kept in sync with mandatoryFloor) */
+  requiredFloor: number | null;
+  /** Enforceable explicit floor allow-list (null = unrestricted) */
+  allowedFloors: number[] | null;
+  /** Enforceable hard-excluded floors (e.g. "avoid floor 1" -> [1]) */
+  excludedFloors: number[];
   preferredFloors: number[];
   avoidFloors: number[];
   mandatoryMinRoomType: RoomType | null;
@@ -225,6 +235,23 @@ export interface ProposedNoticeAction {
   resultMessage?: string;
 }
 
+export type NoticeConditionType = 'vacant' | 'clean' | 'repaired' | 'restricted';
+
+export interface NoticeObligation {
+  id: string;
+  room: string;
+  requiredConditions: NoticeConditionType[];
+  dependencies: string[];
+  deadline?: string;
+  estimatedDurationMinutes: number;
+  latestStartTime?: string;
+  feasible: boolean | null;
+  feasibilityNote?: string;
+  status: 'pending' | 'in_progress' | 'satisfied' | 'overdue' | 'infeasible';
+  unmetConditions: NoticeConditionType[];
+  lastVerifiedAt?: string;
+}
+
 export interface NoticeState {
   noticeId: string;
   text: string;
@@ -237,6 +264,9 @@ export interface NoticeState {
   requiredActionsSummary: string[];
   interpreterSource: 'gemini' | 'deterministic';
   proposedActions: ProposedNoticeAction[];
+  obligations?: NoticeObligation[];
+  relocationRequired?: boolean;
+  ambiguityAlert?: string;
   status: 'active' | 'partially_resolved' | 'resolved' | 'expired';
   raw?: Record<string, unknown>;
 }

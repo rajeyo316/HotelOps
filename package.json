@@ -9,6 +9,7 @@
     "start": "node dist/server.mjs",
     "cli": "tsx server/cli.ts",
     "test": "tsx --test tests/*.test.ts",
+    "eval": "tsx evals/run.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"

@@ -37,6 +37,7 @@ import {
   classifyMessageDeterministic,
   deriveRoomTopology,
   evaluateRoomSuitability,
+  mergeBookingRequirements,
   normalizeRoomType,
   parseBookingCommentDeterministic,
   sanitizeReplyText,
@@ -59,6 +60,11 @@ import {
   prioritizeHousekeepingQueue,
   prioritizeMaintenanceQueue,
 } from './optimizer.ts';
+import {
+  buildNoticeObligations,
+  evaluateObligationsAgainstState,
+  getNoticeReservedRoomIds,
+} from './noticeScheduler.ts';
 
 export interface HotelOpsEngineOptions {
   apiClient?: HotelApiClient;
@@ -417,20 +423,21 @@ export class HotelOpsEngine extends EventEmitter {
         // Priority A: Safety guest messages (30m SLA)
         await this.processPendingMessages(true);
 
-        // Priority B: Optimal room allocation for waiting arrivals (30m wait deadline!)
-        // (processRoomAllocations analyzes all waiting guests' comments before assigning)
-        await this.processRoomAllocations();
-
-        // Priority C: All remaining guest messages (2h SLA)
-        await this.processPendingMessages(false);
-
-        // Priority D: Broken equipment repairs (1 technician, 2h SLA)
-        await this.processMaintenanceQueue();
-
-        // Priority E: Revalidate & apply safe auto-approved notice actions (25/25 preserved)
+        // Priority B: Active notice obligations, room reservations, notice repairs/cleans & verified relocations
+        // (Runs BEFORE ordinary room allocation, maintenance, and housekeeping to protect 25/25 notice SLA)
         await this.processPendingNotices();
 
-        // Priority F: Housekeeping turnaround (2 cleaners max, 4h deadline)
+        // Priority C: Optimal constrained room allocation for waiting arrivals (30m wait deadline!)
+        // (Excludes notice-reserved rooms and validates all mandatory constraints before POST /assign)
+        await this.processRoomAllocations();
+
+        // Priority D: All remaining guest messages (2h SLA)
+        await this.processPendingMessages(false);
+
+        // Priority E: Ordinary broken equipment repairs (1 technician, 2h SLA — notice repairs preempted above)
+        await this.processMaintenanceQueue();
+
+        // Priority F: Ordinary housekeeping turnaround (2 cleaners max, 4h deadline — notice cleaning preempted above)
         await this.processHousekeepingQueue();
       }
 
@@ -728,6 +735,7 @@ export class HotelOpsEngine extends EventEmitter {
         }
       }
     }
+    this.refreshAllNoticeObligations();
   }
 
   private async refreshBookings(initialLoad: boolean): Promise<void> {
@@ -772,8 +780,9 @@ export class HotelOpsEngine extends EventEmitter {
         incoming.requirements.stepFreeRequired || existing.requirements.stepFreeRequired;
 
       // IMPORTANT: Hourly booking report is stale relative to newer events!
-      // Preserve newer event-driven status/room/comment changes unless initial load.
+      // Preserve newer event-driven status/room/comment changes and ALL mandatory constraints unless initial load.
       if (!initialLoad && existing.lastUpdatedSource === 'event') {
+        const mergedReqs = mergeBookingRequirements(incoming.requirements, existing.requirements);
         const merged: BookingState = {
           ...existing,
           // Fill in any previously blank metadata only
@@ -785,22 +794,18 @@ export class HotelOpsEngine extends EventEmitter {
             existing.guestName.startsWith('Guest ') && !incoming.guestName.startsWith('Guest ')
               ? incoming.guestName
               : existing.guestName,
-          requirements: apiStepFree
-            ? { ...existing.requirements, stepFreeRequired: true }
-            : existing.requirements,
+          requirements: mergedReqs,
           raw: { ...(incoming.raw ?? {}), ...(existing.raw ?? {}) },
         };
         this.bookings.set(incoming.bookingId, merged);
       } else {
         const baseReqs =
           existing.comment === incoming.comment && existing.requirements.source === 'gemini'
-            ? existing.requirements
-            : incoming.requirements;
+            ? mergeBookingRequirements(incoming.requirements, existing.requirements)
+            : mergeBookingRequirements(existing.requirements, incoming.requirements);
         const merged: BookingState = {
           ...incoming,
-          requirements: apiStepFree
-            ? { ...baseReqs, stepFreeRequired: true }
-            : baseReqs,
+          requirements: baseReqs,
           assignedRoom: incoming.assignedRoom || existing.assignedRoom,
           arrivedAt: incoming.arrivedAt || existing.arrivedAt,
           waitDeadline: existing.waitDeadline || incoming.waitDeadline,
@@ -898,7 +903,10 @@ export class HotelOpsEngine extends EventEmitter {
             const mergedParty = hasExplicitParty ? normalized.partySize : existing.partySize;
             const nextReqs =
               commentChanged || typeChanged
-                ? parseBookingCommentDeterministic(mergedComment, mergedType)
+                ? mergeBookingRequirements(
+                    existing.requirements,
+                    parseBookingCommentDeterministic(mergedComment, mergedType)
+                  )
                 : existing.requirements;
             const stepFreeRequired =
               bookingObj.step_free === true ||
@@ -998,10 +1006,14 @@ export class HotelOpsEngine extends EventEmitter {
           const arrivalComment = extractString(p, ['comment', 'comments', 'notes', 'special_requests']);
           if (arrivalComment && arrivalComment !== existing.comment) {
             existing.comment = arrivalComment;
+            const mergedReqs = mergeBookingRequirements(
+              existing.requirements,
+              parseBookingCommentDeterministic(arrivalComment, existing.requestedType)
+            );
             existing.requirements = {
-              ...parseBookingCommentDeterministic(arrivalComment, existing.requestedType),
+              ...mergedReqs,
               stepFreeRequired:
-                existing.requirements.stepFreeRequired ||
+                mergedReqs.stepFreeRequired ||
                 p.step_free === true ||
                 p.accessible === true,
             };
@@ -1052,6 +1064,7 @@ export class HotelOpsEngine extends EventEmitter {
         } else {
           summary = `Guest checked out (${bookingId ?? 'unknown'})`;
         }
+        this.refreshAllNoticeObligations();
         this.addLog('info', 'housekeeping', summary);
         break;
       }
@@ -1078,6 +1091,7 @@ export class HotelOpsEngine extends EventEmitter {
             this.cleaningsCompleted += 1;
           }
           room.cleaningDeadline = undefined;
+          this.refreshAllNoticeObligations();
           summary = `Cleaning finished in room ${roomId} — now ready for check-in`;
           this.addLog('info', 'housekeeping', summary);
         }
@@ -1102,6 +1116,7 @@ export class HotelOpsEngine extends EventEmitter {
               this.repairsCompleted += 1;
             }
           }
+          this.refreshAllNoticeObligations();
           summary = `Repair finished in room ${roomId}`;
           this.addLog('info', 'maintenance', summary);
         }
@@ -1221,24 +1236,18 @@ export class HotelOpsEngine extends EventEmitter {
       partySize: booking.partySize,
       availableRooms: [...this.rooms.keys()],
     });
-    const sizeRank: Record<string, number> = { single: 1, double: 2, family: 3 };
-    const mergedMinType =
-      (sizeRank[parsed.mandatoryMinRoomType ?? ''] ?? 0) >=
-      (sizeRank[det.mandatoryMinRoomType ?? ''] ?? 0)
-        ? parsed.mandatoryMinRoomType
-        : det.mandatoryMinRoomType;
-
-    // Never allow comment analysis to clear an API-level step_free: true or deterministic upgrade constraint
+    // Never allow comment analysis to clear API-level step_free: true, deterministic floor bounds, or upgrade constraints
+    const combined = mergeBookingRequirements(
+      mergeBookingRequirements(booking.requirements, det),
+      parsed
+    );
     booking.requirements = {
-      ...parsed,
-      mandatoryMinRoomType: mergedMinType,
+      ...combined,
       stepFreeRequired:
-        parsed.stepFreeRequired ||
-        det.stepFreeRequired ||
-        booking.requirements.stepFreeRequired ||
+        combined.stepFreeRequired ||
         booking.raw?.step_free === true ||
         booking.raw?.accessible === true,
-      notes: parsed.notes.length > 0 ? parsed.notes : det.notes,
+      notes: combined.notes.length > 0 ? combined.notes : det.notes,
     };
     this.addLog(
       'decision',
@@ -1394,7 +1403,8 @@ export class HotelOpsEngine extends EventEmitter {
 
     const queue = prioritizeMaintenanceQueue(
       [...this.maintenanceJobs.values()],
-      this.hotelTime
+      this.hotelTime,
+      this.getNoticeRepairRoomIds()
     );
     const nextJob = queue.find((j) => j.status === 'queued');
     if (!nextJob) return;
@@ -1484,13 +1494,15 @@ export class HotelOpsEngine extends EventEmitter {
         );
         if (waiting.length === 0) break;
 
+        const reservedRoomIds = getNoticeReservedRoomIds(this.notices.values());
         const unlockedRooms = [...this.rooms.values()].filter(
-          (r) => !this.pendingRoomLocks.has(r.room)
+          (r) => !this.pendingRoomLocks.has(r.room) && !reservedRoomIds.has(r.room)
         );
         const recommendations = computeOptimalAssignments(
           waiting,
           unlockedRooms,
-          this.hotelTime
+          this.hotelTime,
+          reservedRoomIds
         );
         if (recommendations.length === 0) break;
 
@@ -1501,6 +1513,7 @@ export class HotelOpsEngine extends EventEmitter {
         const room = this.rooms.get(rec.room);
         if (!booking || !room) continue;
         if (booking.status !== 'arrived' || booking.assignedRoom) continue;
+        if (reservedRoomIds.has(room.room)) continue;
 
         const check = evaluateRoomSuitability(booking, room);
         if (!check.suitable) {
@@ -1622,7 +1635,8 @@ export class HotelOpsEngine extends EventEmitter {
       [...this.housekeepingJobs.values()],
       [...this.rooms.values()],
       [...this.bookings.values()],
-      this.hotelTime
+      this.hotelTime,
+      this.getNoticeCleanRoomsMap()
     );
 
     for (const job of sorted) {
@@ -1675,9 +1689,75 @@ export class HotelOpsEngine extends EventEmitter {
       bookings: [...this.bookings.values()],
     });
 
+    const { obligations, relocationRequired, ambiguityAlert } = buildNoticeObligations({
+      noticeId,
+      text,
+      deadline: interpretation.deadline,
+      affectedRooms: interpretation.affectedRooms,
+      proposedActions: interpretation.proposedActions,
+      rooms: [...this.rooms.values()],
+      hotelTime: receivedAt || this.hotelTime,
+    });
+
     const proposedActions: ProposedNoticeAction[] = interpretation.proposedActions.map(
-      (rawAct, idx) => this.validateProposedNoticeAction(rawAct, `${noticeId}-act-${idx}`)
+      (rawAct, idx) =>
+        this.validateProposedNoticeAction(rawAct, `${noticeId}-act-${idx}`, {
+          fromObligation: obligations.some((o) => o.room === rawAct.payload.room),
+        })
     );
+
+    // Ensure every obligation requiring clean/repair has a corresponding actionable entry if missing
+    for (const obl of obligations) {
+      const rm = this.rooms.get(obl.room);
+      if (
+        obl.requiredConditions.includes('clean') &&
+        rm &&
+        !rm.clean &&
+        !proposedActions.some((a) => a.type === 'clean' && a.payload.room === obl.room)
+      ) {
+        proposedActions.push(
+          this.validateProposedNoticeAction(
+            {
+              type: 'clean',
+              description: `Dispatch cleaner to room ${obl.room}`,
+              reason: `Required by notice obligation before ${obl.deadline ?? 'deadline'}.`,
+              riskLevel: 'low',
+              payload: { room: obl.room },
+            },
+            `${noticeId}-obl-clean-${obl.room}`,
+            { fromObligation: true }
+          )
+        );
+      }
+      if (
+        obl.requiredConditions.includes('repaired') &&
+        rm &&
+        !rm.repairing &&
+        !proposedActions.some((a) => a.type === 'repair' && a.payload.room === obl.room)
+      ) {
+        proposedActions.push(
+          this.validateProposedNoticeAction(
+            {
+              type: 'repair',
+              description: `Dispatch repair technician to room ${obl.room}`,
+              reason: `Required by notice obligation before ${obl.deadline ?? 'deadline'}.`,
+              riskLevel: 'low',
+              payload: { room: obl.room },
+            },
+            `${noticeId}-obl-repair-${obl.room}`,
+            { fromObligation: true }
+          )
+        );
+        if (rm) {
+          this.ensureMaintenanceJob(
+            obl.room,
+            `Notice requirement: ${text.slice(0, 90)}`,
+            receivedAt || this.hotelTime || '',
+            true
+          );
+        }
+      }
+    }
 
     const notice: NoticeState = {
       noticeId,
@@ -1685,17 +1765,50 @@ export class HotelOpsEngine extends EventEmitter {
       receivedAt,
       deadline: interpretation.deadline,
       summary: interpretation.summary,
-      affectedRooms: interpretation.affectedRooms,
+      affectedRooms: [...new Set([...interpretation.affectedRooms, ...obligations.map((o) => o.room)])].sort(),
       affectedBookings: interpretation.affectedBookings,
       constraints: interpretation.constraints,
       requiredActionsSummary: interpretation.requiredActionsSummary,
       interpreterSource: interpretation.source,
       proposedActions,
+      obligations,
+      relocationRequired,
+      ambiguityAlert,
       status: 'active',
       raw,
     };
 
     this.notices.set(noticeId, notice);
+
+    if (ambiguityAlert) {
+      this.recordMonitorIncident({
+        category: 'unexpected_notice',
+        type: 'notice_action_paused',
+        severity: 'warning',
+        reference: `Notice ${noticeId}`,
+        apiAction: 'Interpret notice',
+        apiOutcome: 'Ambiguous wording flagged',
+        message: ambiguityAlert,
+        rootCause: 'Notice did not unambiguously specify room targets or readiness requirements.',
+        recommendedFix: 'Inspect the notice text and confirm manual room restrictions or dispatches.',
+      });
+    }
+
+    for (const obl of obligations) {
+      if (obl.status === 'infeasible' || obl.status === 'overdue') {
+        this.recordMonitorIncident({
+          category: 'unexpected_notice',
+          type: 'notice_action_paused',
+          severity: 'critical',
+          reference: `Notice ${noticeId} · Room ${obl.room}`,
+          apiAction: 'Feasibility check',
+          apiOutcome: obl.feasibilityNote ?? 'Insufficient time/capacity',
+          message: `Notice ${noticeId} room ${obl.room}: ${obl.feasibilityNote}`,
+          rootCause: 'Remaining hotel time is shorter than required cleaning/repair duration under staff limits.',
+          recommendedFix: 'Prioritize immediately or escalate manually before deadline.',
+        });
+      }
+    }
   }
 
   private validateProposedNoticeAction(
@@ -1706,7 +1819,8 @@ export class HotelOpsEngine extends EventEmitter {
       riskLevel: 'low' | 'medium' | 'high';
       payload: ProposedNoticeAction['payload'];
     },
-    id: string
+    id: string,
+    opts?: { fromObligation?: boolean }
   ): ProposedNoticeAction {
     const notes: string[] = [];
     let verdict: ProposedNoticeAction['verdict'] = 'paused_risky';
@@ -1759,7 +1873,7 @@ export class HotelOpsEngine extends EventEmitter {
           verdict = 'paused_risky';
           notes.push('All 2 cleaners are busy — queued for next available cleaner slot.');
         } else {
-          verdict = rawAct.riskLevel === 'high' ? 'paused_risky' : 'safe_auto';
+          verdict = rawAct.riskLevel === 'high' && !opts?.fromObligation ? 'paused_risky' : 'safe_auto';
           notes.push('Validated against housekeeping availability and occupancy rules.');
         }
         break;
@@ -1776,8 +1890,12 @@ export class HotelOpsEngine extends EventEmitter {
           verdict = 'paused_risky';
           notes.push('Repair technician is currently occupied — execute when free.');
         } else {
-          verdict = rawAct.riskLevel === 'low' ? 'safe_auto' : 'paused_risky';
-          notes.push('Validated repair dispatch; medium/high risk paused for operator confirmation.');
+          verdict = rawAct.riskLevel === 'low' || opts?.fromObligation ? 'safe_auto' : 'paused_risky';
+          notes.push(
+            verdict === 'safe_auto'
+              ? 'Validated repair dispatch for active notice obligation.'
+              : 'Validated repair dispatch; medium/high risk paused for operator confirmation.'
+          );
         }
         break;
       }
@@ -1829,14 +1947,145 @@ export class HotelOpsEngine extends EventEmitter {
     };
   }
 
-  private async processPendingNotices(): Promise<void> {
+  private getNoticeCleanRoomsMap(): Map<string, string | undefined> {
+    const map = new Map<string, string | undefined>();
     for (const notice of this.notices.values()) {
+      if (notice.status === 'resolved') continue;
+      for (const obl of notice.obligations ?? []) {
+        if (obl.requiredConditions.includes('clean') && obl.unmetConditions.includes('clean')) {
+          map.set(obl.room, obl.deadline ?? notice.deadline);
+        }
+      }
+    }
+    return map;
+  }
+
+  private getNoticeRepairRoomIds(): Set<string> {
+    const set = new Set<string>();
+    for (const notice of this.notices.values()) {
+      if (notice.status === 'resolved') continue;
+      for (const obl of notice.obligations ?? []) {
+        if (obl.requiredConditions.includes('repaired') && obl.unmetConditions.includes('repaired')) {
+          set.add(obl.room);
+        }
+      }
+    }
+    return set;
+  }
+
+  private refreshAllNoticeObligations(): void {
+    const allRooms = [...this.rooms.values()];
+    for (const notice of this.notices.values()) {
+      if (notice.obligations && notice.obligations.length > 0) {
+        notice.obligations = evaluateObligationsAgainstState({
+          obligations: notice.obligations,
+          rooms: allRooms,
+          hotelTime: this.hotelTime,
+          deadline: notice.deadline,
+        });
+      }
+      this.updateNoticeStatus(notice);
+    }
+  }
+
+  private async processPendingNotices(): Promise<void> {
+    const reservedByNotices = getNoticeReservedRoomIds(this.notices.values());
+
+    // Process notices ordered by earliest deadline first
+    const orderedNotices = [...this.notices.values()].sort((a, b) => {
+      const remA = a.deadline ? diffHotelMinutes(this.hotelTime, a.deadline) ?? 9999 : 9999;
+      const remB = b.deadline ? diffHotelMinutes(this.hotelTime, b.deadline) ?? 9999 : 9999;
+      return remA - remB;
+    });
+
+    for (const notice of orderedNotices) {
+      // 1. Re-evaluate structured obligations against live room state
+      if (notice.obligations && notice.obligations.length > 0) {
+        notice.obligations = evaluateObligationsAgainstState({
+          obligations: notice.obligations,
+          rooms: [...this.rooms.values()],
+          hotelTime: this.hotelTime,
+          deadline: notice.deadline,
+        });
+      }
+
+      // 2. If notice explicitly requires occupied rooms to be empty/vacated before a deadline,
+      // attempt a strictly validated relocation to a clean vacant non-reserved suitable room
+      if (notice.relocationRequired && notice.obligations && this.automationMode === 'active') {
+        for (const obl of notice.obligations) {
+          if (!obl.unmetConditions.includes('vacant')) continue;
+          const room = this.rooms.get(obl.room);
+          if (!room || !room.occupied || !room.currentBookingId) continue;
+          const guestBooking = this.bookings.get(room.currentBookingId);
+          if (!guestBooking) continue;
+
+          // Ensure guest comment constraints are analyzed before moving them!
+          await this.ensureBookingCommentAnalyzed(guestBooking);
+
+          const relocateKey = `notice-relocate:${notice.noticeId}:${guestBooking.bookingId}:${obl.room}`;
+          if (this.executedActionKeys.has(relocateKey) || this.isActionCoolingDown(relocateKey)) {
+            continue;
+          }
+
+          const candidates = [...this.rooms.values()]
+            .filter(
+              (cand) =>
+                cand.room !== obl.room &&
+                !reservedByNotices.has(cand.room) &&
+                !this.pendingRoomLocks.has(cand.room) &&
+                evaluateRoomSuitability(guestBooking, cand).suitable
+            )
+            .sort((a, b) => {
+              const sa = evaluateRoomSuitability(guestBooking, a).preferenceScore;
+              const sb = evaluateRoomSuitability(guestBooking, b).preferenceScore;
+              return sb - sa;
+            });
+
+          if (candidates.length > 0) {
+            const target = candidates[0];
+            this.executedActionKeys.add(relocateKey);
+            const res = await this.manualAssign(guestBooking.bookingId, target.room);
+            if (res.ok) {
+              this.addLog(
+                'action',
+                'notice',
+                `Relocated ${guestBooking.guestName} (${guestBooking.bookingId}) from ${obl.room} -> ${target.room} for notice ${notice.noticeId}.`
+              );
+              // Immediately mark former room dirty so cleaners can prep it for the notice deadline!
+              const vacatedRoom = this.rooms.get(obl.room);
+              if (vacatedRoom && !vacatedRoom.occupied && !vacatedRoom.clean) {
+                this.ensureHousekeepingJob(obl.room, this.hotelTime ?? '');
+              }
+            } else {
+              this.scheduleActionRetry(relocateKey, res.message, 5000);
+            }
+          } else {
+            this.recordMonitorIncident({
+              category: 'unexpected_notice',
+              type: 'notice_action_paused',
+              severity: 'critical',
+              reference: `Notice ${notice.noticeId} · Room ${obl.room}`,
+              apiAction: 'Relocation search',
+              apiOutcome: 'No clean suitable replacement room available',
+              message: `Cannot relocate ${guestBooking.guestName} (${guestBooking.bookingId}) from room ${obl.room}: no clean, vacant, non-reserved suitable replacement room exists.`,
+              rootCause: 'All alternative rooms are occupied, dirty, restricted, or violate guest constraints.',
+              recommendedFix: 'Wait for checkout/cleaning completion or intervene manually.',
+            });
+          }
+        }
+      }
+
+      // 3. Re-validate and execute safe notice actions (including previously paused/occupied ones)
       for (const act of notice.proposedActions) {
         if (act.status !== 'pending') continue;
-        // Re-validate pending actions that were previously paused for capacity or occupancy
+
+        const isObligationAct = Boolean(
+          act.payload.room && notice.obligations?.some((o) => o.room === act.payload.room)
+        );
         if (
-          act.verdict === 'paused_risky' &&
-          (act.type === 'restrict_room' || act.type === 'clean' || act.type === 'repair')
+          act.type === 'restrict_room' ||
+          act.type === 'clean' ||
+          act.type === 'repair'
         ) {
           const revalidated = this.validateProposedNoticeAction(
             {
@@ -1846,15 +2095,75 @@ export class HotelOpsEngine extends EventEmitter {
               riskLevel: act.riskLevel,
               payload: act.payload,
             },
-            act.id
+            act.id,
+            { fromObligation: isObligationAct }
           );
           act.verdict = revalidated.verdict;
           act.validationNotes = revalidated.validationNotes;
         }
+
         // Confirmed user choice: auto-execute validated safe actions, pause risky ones!
         if (act.verdict === 'safe_auto') {
           await this.executeNoticeAction(notice.noticeId, act.id, true);
         }
+      }
+
+      // 4. Direct obligation dispatch for rooms needing repair or cleaning whose actions weren't yet satisfied
+      if (this.automationMode === 'active' && notice.obligations) {
+        for (const obl of notice.obligations) {
+          const room = this.rooms.get(obl.room);
+          if (!room) continue;
+
+          // Auto-restrict once vacant
+          if (obl.requiredConditions.includes('restricted') && !room.occupied && !room.noticeRestricted) {
+            room.noticeRestricted = true;
+            room.noticeRestrictionReason = `Reserved for notice ${notice.noticeId}`;
+            this.addLog('action', 'notice', `Reserved vacant room ${obl.room} for notice ${notice.noticeId}.`);
+          }
+
+          // Preempt single repair tech for notice repairs
+          if (
+            obl.requiredConditions.includes('repaired') &&
+            obl.unmetConditions.includes('repaired') &&
+            !room.repairing &&
+            this.getActiveRepairCount() < WORKER_CAPACITY.REPAIR
+          ) {
+            const rk = `notice-repair:${notice.noticeId}:${obl.room}`;
+            if (!this.executedActionKeys.has(rk) && !this.isActionCoolingDown(rk)) {
+              this.executedActionKeys.add(rk);
+              const res = await this.manualRepair(obl.room, `Notice ${notice.noticeId} requirement`);
+              if (!res.ok) this.scheduleActionRetry(rk, res.message, 10000);
+            }
+          }
+
+          // Preempt 2 cleaners for notice cleaning (ONLY once room is vacant!)
+          if (
+            obl.requiredConditions.includes('clean') &&
+            obl.unmetConditions.includes('clean') &&
+            !room.occupied &&
+            !room.clean &&
+            !room.cleaning &&
+            !this.pendingRoomLocks.has(obl.room) &&
+            this.getActiveCleanerCount() < WORKER_CAPACITY.CLEANERS
+          ) {
+            const ck = `notice-clean:${notice.noticeId}:${obl.room}`;
+            if (!this.executedActionKeys.has(ck) && !this.isActionCoolingDown(ck)) {
+              this.executedActionKeys.add(ck);
+              const res = await this.manualClean(obl.room);
+              if (!res.ok) this.scheduleActionRetry(ck, res.message, 10000);
+            }
+          }
+        }
+      }
+
+      // 5. Final authoritative verification pass for this notice
+      if (notice.obligations && notice.obligations.length > 0) {
+        notice.obligations = evaluateObligationsAgainstState({
+          obligations: notice.obligations,
+          rooms: [...this.rooms.values()],
+          hotelTime: this.hotelTime,
+          deadline: notice.deadline,
+        });
       }
       this.updateNoticeStatus(notice);
     }
@@ -1985,9 +2294,23 @@ export class HotelOpsEngine extends EventEmitter {
     const pending = notice.proposedActions.filter((a) => a.status === 'pending').length;
     const failed = notice.proposedActions.filter((a) => a.status === 'failed').length;
     const executed = notice.proposedActions.filter((a) => a.status === 'executed').length;
-    if (pending === 0 && failed === 0) {
+
+    const obligations = notice.obligations ?? [];
+    const unmetObligations = obligations.filter((o) => o.unmetConditions.length > 0);
+    const overdueObligations = obligations.filter((o) => o.status === 'overdue');
+    const satisfiedObligations = obligations.filter((o) => o.status === 'satisfied');
+
+    const allActionsClear = pending === 0 && failed === 0;
+    const allObligationsSatisfied = unmetObligations.length === 0;
+
+    if (overdueObligations.length > 0) {
+      notice.status = 'expired';
+      return;
+    }
+
+    if (allActionsClear && allObligationsSatisfied) {
       notice.status = 'resolved';
-    } else if (executed > 0) {
+    } else if (executed > 0 || satisfiedObligations.length > 0) {
       notice.status = 'partially_resolved';
     } else {
       notice.status = 'active';
@@ -2574,7 +2897,8 @@ export class HotelOpsEngine extends EventEmitter {
       [...this.housekeepingJobs.values()],
       [...this.rooms.values()],
       [...this.bookings.values()],
-      this.hotelTime
+      this.hotelTime,
+      this.getNoticeCleanRoomsMap()
     );
     this.housekeepingJobs.clear();
     for (const j of sortedHk) {
@@ -2583,7 +2907,8 @@ export class HotelOpsEngine extends EventEmitter {
 
     const sortedMnt = prioritizeMaintenanceQueue(
       [...this.maintenanceJobs.values()],
-      this.hotelTime
+      this.hotelTime,
+      this.getNoticeRepairRoomIds()
     );
     this.maintenanceJobs.clear();
     for (const j of sortedMnt) {

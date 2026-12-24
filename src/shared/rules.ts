@@ -140,12 +140,36 @@ export function evaluateRoomSuitability(
     reasons.push('Guest requires step-free access (Floor 1 only)');
   }
 
-  // Mandatory explicit floor constraint
+  // Enforceable exact required floor constraint
+  const reqFloor =
+    booking.requirements.requiredFloor ?? booking.requirements.mandatoryFloor ?? null;
+  if (reqFloor !== null && room.floor !== reqFloor) {
+    reasons.push(`Mandatory floor ${reqFloor} required`);
+  }
+
+  // Enforceable minimum floor constraint (e.g. "floor 3 or higher")
+  if (booking.requirements.minFloor !== null && room.floor < booking.requirements.minFloor) {
+    reasons.push(`Mandatory minimum floor ${booking.requirements.minFloor} required (room is floor ${room.floor})`);
+  }
+
+  // Enforceable maximum floor constraint (e.g. "nothing above second floor")
+  if (booking.requirements.maxFloor !== null && room.floor > booking.requirements.maxFloor) {
+    reasons.push(`Mandatory maximum floor ${booking.requirements.maxFloor} required (room is floor ${room.floor})`);
+  }
+
+  // Enforceable explicit allowed floors set
   if (
-    booking.requirements.mandatoryFloor !== null &&
-    room.floor !== booking.requirements.mandatoryFloor
+    booking.requirements.allowedFloors !== null &&
+    booking.requirements.allowedFloors.length > 0 &&
+    !booking.requirements.allowedFloors.includes(room.floor)
   ) {
-    reasons.push(`Mandatory floor ${booking.requirements.mandatoryFloor} required`);
+    reasons.push(`Room floor ${room.floor} is outside allowed floors [${booking.requirements.allowedFloors.join(', ')}]`);
+  }
+
+  // Enforceable excluded floors (hard constraint)
+  const hardExcluded = booking.requirements.excludedFloors ?? [];
+  if (hardExcluded.includes(room.floor)) {
+    reasons.push(`Floor ${room.floor} excluded by guest requirement`);
   }
 
   // Explicit avoided rooms (e.g. from notice or comment)
@@ -153,10 +177,9 @@ export function evaluateRoomSuitability(
     reasons.push(`Room ${room.room} excluded by booking requirement`);
   }
 
-  // Avoided floors (strong preference, treat as soft unless explicitly mandatory)
-  if (booking.requirements.avoidFloors.includes(room.floor)) {
-    preferenceScore -= 30;
-    preferenceNotes.push(`Avoided floor ${room.floor}`);
+  // Legacy avoidFloors check (treat as hard exclusion if not already caught)
+  if (!hardExcluded.includes(room.floor) && booking.requirements.avoidFloors.includes(room.floor)) {
+    reasons.push(`Floor ${room.floor} avoided/excluded by booking requirement`);
   }
 
   // Broken room penalty (if not already outOfOrder)
@@ -256,6 +279,11 @@ export function parseBookingCommentDeterministic(
       source: 'none',
       stepFreeRequired: false,
       mandatoryFloor: null,
+      minFloor: null,
+      maxFloor: null,
+      requiredFloor: null,
+      allowedFloors: null,
+      excludedFloors: [],
       preferredFloors: [],
       avoidFloors: [],
       mandatoryMinRoomType: null,
@@ -277,64 +305,214 @@ export function parseBookingCommentDeterministic(
   const unsupportedRequests: string[] = [];
   const preferredFloors: number[] = [];
   const avoidFloors: number[] = [];
+  const excludedFloors: number[] = [];
   const avoidRooms: string[] = [];
 
-  // Accessibility / step-free detection
+  // Accessibility / step-free detection (English + multilingual)
   const stepFreeRequired =
-    /\b(step[\s-]?free|wheelchair|mobility|limited mobility|no stairs|no steps|cannot climb stairs|can't climb stairs|can't do stairs|cannot do stairs|cannot manage stairs|can't manage stairs|struggle with stairs|hard to climb stairs|difficulty with stairs|unable to use stairs|bad knee|knee surgery|bad back|broken leg|uses? a cane|cane|elderly|ramp|ground floor only|first floor only|1st floor only|floor 1 only|accessible room|disabled access|walker|crutches|stroller access required)\b/.test(
+    /\b(step[\s-]?free|wheelchair|mobility|limited mobility|no stairs|no steps|cannot climb stairs|can't climb stairs|can't do stairs|cannot do stairs|cannot manage stairs|can't manage stairs|struggle with stairs|hard to climb stairs|difficulty with stairs|unable to use stairs|bad knee|knee surgery|bad back|broken leg|uses? a cane|cane|elderly|ramp|ground floor only|first floor only|1st floor only|floor 1 only|accessible room|disabled access|walker|crutches|stroller access required|sin escaleras|silla de ruedas|accesible|sans escalier|fauteuil roulant|barrierefrei|rollstuhl|senza scale|sedia a rotelle)\b/.test(
       lower
     );
   if (stepFreeRequired) {
     notes.push('Mandatory step-free access: Floor 1 only');
   }
 
-  // Explicit floor detection (e.g. "floor 3", "3rd floor", "ground floor")
   let mandatoryFloor: number | null = null;
-  if (/\bground floor\b/.test(lower) || /\b1st floor\b/.test(lower) || /\bfirst floor\b/.test(lower) || /\bfloor 1\b/.test(lower)) {
-    const avoidFloor1 = /\b(?:avoid|not|no)\s+(?:the\s+)?(?:ground\s+floor|1st\s+floor|first\s+floor|floor\s*1)\b/.test(lower);
+  let minFloor: number | null = null;
+  let maxFloor: number | null = null;
+  let allowedFloors: number[] | null = null;
+
+  const parseFloorWord = (token: string | undefined): number | null => {
+    if (!token) return null;
+    const t = token.trim().toLowerCase();
+    if (/^(1|1st|first|ground|primera|primer|1er|1re|premi[eè]r|erster|erste|erdgeschoss|primo|piano terra)$/.test(t)) return 1;
+    if (/^(2|2nd|second|segunda|segundo|2e|2[eè]me|deuxi[eè]me|zweiter|zweite|secondo)$/.test(t)) return 2;
+    if (/^(3|3rd|third|tercera|tercer|tercero|3e|3[eè]me|troisi[eè]me|dritter|dritte|terzo)$/.test(t)) return 3;
+    if (/^(4|4th|fourth|top|cuarta|cuarto|4e|4[eè]me|quatri[eè]me|vierter|vierte|quarto|ultimo)$/.test(t)) return 4;
+    return null;
+  };
+
+  const applyMin = (f: number) => {
+    if (f >= 1 && f <= 4) {
+      minFloor = minFloor === null ? f : Math.max(minFloor, f);
+    }
+  };
+  const applyMax = (f: number) => {
+    if (f >= 1 && f <= 4) {
+      maxFloor = maxFloor === null ? f : Math.min(maxFloor, f);
+    }
+  };
+  const applyExclude = (f: number) => {
+    if (f >= 1 && f <= 4) {
+      excludedFloors.push(f);
+      avoidFloors.push(f);
+    }
+  };
+
+  const fToken = '(?:1|2|3|4|1st|2nd|3rd|4th|first|second|third|fourth|ground|top|primera|primer|segunda|segundo|tercera|tercer|tercero|cuarta|cuarto|1er|2e|3e|4e|2[eè]me|3[eè]me|4[eè]me|erster|erste|zweiter|zweite|dritter|dritte|vierter|vierte|primo|secondo|terzo|quarto)';
+  const fNoun = '(?:floor|level|storey|story|piso|planta|[eé]tage|stock|etage|piano)';
+
+  // Helper to capture floor number from either "floor 3" or "3rd floor"
+  const floorRef = `(?:(?:the\\s+)?${fNoun}\\s*(${fToken})|(?:the\\s+)?(${fToken})(?:\\.|°|º)?\\s*${fNoun})`;
+
+  // 1) Range bounds: "floor 3 or higher", "at least the third floor", "nothing below floor 3", "floor 3+"
+  const minPatterns = [
+    new RegExp(`${floorRef}\\s*(?:or\\s+higher|or\\s+above|and\\s+above|and\\s+up|or\\s+up|\\+|o\\s+superior|o\\s+m[aá]s\\s+alto|o\\s+m[aá]s|ou\\s+plus|ou\\s+sup[eé]rieur|oder\\s+h[oö]her|o\\s+superiore|minimum|min\\.?\\b)`, 'g'),
+    new RegExp(`\\b(?:at\\s+least|minimum|min|no\\s+lower\\s+than|not\\s+lower\\s+than|nothing\\s+below|not\\s+below|al\\s+menos|nada\\s+por\\s+debajo\\s+d(?:e|el)|au\\s+moins|mindestens|nicht\\s+unter|almeno|niente\\s+sotto)\\s+(?:on\\s+|the\\s+|al\\s+|dem\\s+|del\\s+)?${floorRef}`, 'g'),
+    new RegExp(`\\b(?:on\\s+)?floor\\s*([1-4])\\+`, 'g'),
+  ];
+  for (const rx of minPatterns) {
+    let m: RegExpExecArray | null;
+    while ((m = rx.exec(lower)) !== null) {
+      const n = parseFloorWord(m[1] || m[2]);
+      if (n !== null) {
+        applyMin(n);
+        notes.push(`Mandatory minimum floor: ${n}`);
+      }
+    }
+  }
+
+  // Strictly above floor N => minFloor = N + 1 (e.g. "above the 2nd floor" => floor 3+)
+  const strictlyAboveRx = new RegExp(
+    `\\b(?:higher\\s+than|above|over|por\\s+encima\\s+d(?:e|el)|au-dessus\\s+du|über\\s+dem|sopra\\s+(?:il|al))\\s+${floorRef}`,
+    'g'
+  );
+  {
+    let m: RegExpExecArray | null;
+    while ((m = strictlyAboveRx.exec(lower)) !== null) {
+      const full = m[0];
+      // Ignore "nothing above X" / "not above X" — those are maxFloor!
+      const idx = m.index;
+      const prefix = lower.slice(Math.max(0, idx - 18), idx);
+      if (/\b(nothing|not|no|never|nada|rien|nichts|niente)\s+$/.test(prefix)) continue;
+      const n = parseFloorWord(m[1] || m[2]);
+      if (n !== null && n < 4) {
+        applyMin(n + 1);
+        notes.push(`Mandatory minimum floor: ${n + 1} (above floor ${n})`);
+      }
+    }
+  }
+
+  // 2) Upper bounds: "nothing above the second floor", "floor 2 or below", "no higher than floor 2"
+  const maxPatterns = [
+    new RegExp(`${floorRef}\\s*(?:or\\s+below|or\\s+lower|and\\s+below|and\\s+lower|or\\s+under|o\\s+inferior|o\\s+m[aá]s\\s+bajo|ou\\s+moins|ou\\s+inf[eé]rieur|oder\\s+niedriger|oder\\s+tiefer|o\\s+inferiore|maximum|max\\.?\\b)`, 'g'),
+    new RegExp(`\\b(?:nothing\\s+above|not\\s+above|no\\s+above|no\\s+higher\\s+than|not\\s+higher\\s+than|at\\s+most|maximum|max|up\\s+to|no\\s+more\\s+than|nada\\s+por\\s+encima\\s+d(?:e|el)|no\\s+m[aá]s\\s+alto\\s+d(?:e|el)|rien\\s+au-dessus\\s+du|pas\\s+plus\\s+haut\\s+que|nichts\\s+über\\s+dem|nicht\\s+h[oö]her\\s+als|höchstens|niente\\s+sopra|non\\s+sopra)\\s+(?:the\\s+|than\\s+|el\\s+|la\\s+|le\\s+|dem\\s+|il\\s+|al\\s+)?${floorRef}`, 'g'),
+  ];
+  for (const rx of maxPatterns) {
+    let m: RegExpExecArray | null;
+    while ((m = rx.exec(lower)) !== null) {
+      const n = parseFloorWord(m[1] || m[2]);
+      if (n !== null) {
+        applyMax(n);
+        notes.push(`Mandatory maximum floor: ${n}`);
+      }
+    }
+  }
+
+  // Strictly below floor N => maxFloor = N - 1 (e.g. "below the 3rd floor" => floor 2 or lower)
+  const strictlyBelowRx = new RegExp(
+    `\\b(?:lower\\s+than|below|under|por\\s+debajo\\s+d(?:e|el)|en\\s+dessous\\s+du|unter\\s+dem|sotto\\s+(?:il|al))\\s+${floorRef}`,
+    'g'
+  );
+  {
+    let m: RegExpExecArray | null;
+    while ((m = strictlyBelowRx.exec(lower)) !== null) {
+      const idx = m.index;
+      const prefix = lower.slice(Math.max(0, idx - 18), idx);
+      if (/\b(nothing|not|no|never|nada|rien|nichts|niente)\s+$/.test(prefix)) continue;
+      const n = parseFloorWord(m[1] || m[2]);
+      if (n !== null && n > 1) {
+        applyMax(n - 1);
+        notes.push(`Mandatory maximum floor: ${n - 1} (below floor ${n})`);
+      }
+    }
+  }
+
+  // 3) Explicit "higher floors only" / "lower floors only" / fear of heights
+  if (/\b(higher\s+floors?\s+only|upper\s+floors?\s+only|high\s+floors?\s+only|only\s+(?:on\s+)?(?:a\s+)?high(?:er)?\s+floor|only\s+(?:on\s+)?upper\s+floors?)\b/.test(lower)) {
+    applyMin(3);
+    notes.push('Mandatory upper floor requested (Floor 3+)');
+  }
+  if (/\b(lower\s+floors?\s+only|low\s+floors?\s+only|only\s+(?:on\s+)?(?:a\s+)?low(?:er)?\s+floor|only\s+(?:on\s+)?lower\s+floors?)\b/.test(lower)) {
+    applyMax(2);
+    notes.push('Mandatory lower floor requested (Floor 1-2)');
+  }
+  if (
+    maxFloor === null &&
+    mandatoryFloor === null &&
+    /\b(scared\s+of\s+heights|afraid\s+of\s+heights|fear\s+of\s+heights|acrophobia|vertigo|miedo\s+a\s+las\s+alturas|peur\s+du\s+vide|h[oö]henangst|paura\s+dell'altezza)\b/.test(lower)
+  ) {
+    applyMax(2);
+    notes.push('Fear of heights: restricted to Floor 1-2');
+  }
+
+  // 4) Explicit "ground floor only" / "floor X only" / "avoid floor X"
+  const groundMentioned =
+    /\bground floor\b/.test(lower) ||
+    /\b1st floor\b/.test(lower) ||
+    /\bfirst floor\b/.test(lower) ||
+    /\bfloor 1\b/.test(lower);
+  if (groundMentioned) {
+    const avoidFloor1 = /\b(?:avoid|not|no|skip|except|never|don't want|do not want)\s+(?:on\s+)?(?:the\s+)?(?:ground\s+floor|1st\s+floor|first\s+floor|floor\s*1)\b/.test(lower);
+    const mustFloor1 =
+      /\b(?:must|only|strictly|required|need)\b[^.,;]{0,20}\b(?:ground\s+floor|1st\s+floor|first\s+floor|floor\s*1)\b|\b(?:ground\s+floor|1st\s+floor|first\s+floor|floor\s*1)\s+only\b/.test(lower);
     if (avoidFloor1 && !stepFreeRequired) {
-      avoidFloors.push(1);
-    } else if (/\b(must|only|required|need)\b/.test(lower) || stepFreeRequired) {
+      applyExclude(1);
+    } else if ((mustFloor1 || stepFreeRequired) && minFloor === null && maxFloor === null) {
       mandatoryFloor = 1;
-    } else {
+    } else if (mustFloor1 && minFloor === null && maxFloor !== null && maxFloor >= 1) {
+      mandatoryFloor = 1;
+    } else if (minFloor === null && maxFloor === null) {
       preferredFloors.push(1);
     }
-    notes.push('Floor 1 requested');
+    notes.push('Floor 1 referenced');
   }
+
   const floorPatterns = [
     {
       num: 2,
       rx: /\b(floor\s*2|2nd\s*floor|second\s*floor)\b/,
-      avoidRx: /\b(?:avoid|not|no|skip|except)\s+(?:the\s+)?(?:floor\s*2|2nd\s*floor|second\s*floor)\b/,
-      mustRx: /\b(?:must|only|strictly)\b[^.,;]{0,20}\b(?:floor\s*2|2nd\s*floor|second\s*floor)\b|\b(?:floor\s*2|2nd\s*floor|second\s*floor)\s+only\b/,
+      avoidRx: /\b(?:avoid|not|no|skip|except|never|anything\s+but|anything\s+except)\s+(?:on\s+)?(?:the\s+)?(?:floor\s*2|2nd\s*floor|second\s*floor)\b/,
+      mustRx: /\b(?:must|only|strictly|required)\b[^.,;]{0,20}\b(?:floor\s*2|2nd\s*floor|second\s*floor)\b|\b(?:floor\s*2|2nd\s*floor|second\s*floor)\s+only\b/,
     },
     {
       num: 3,
       rx: /\b(floor\s*3|3rd\s*floor|third\s*floor)\b/,
-      avoidRx: /\b(?:avoid|not|no|skip|except)\s+(?:the\s+)?(?:floor\s*3|3rd\s*floor|third\s*floor)\b/,
-      mustRx: /\b(?:must|only|strictly)\b[^.,;]{0,20}\b(?:floor\s*3|3rd\s*floor|third\s*floor)\b|\b(?:floor\s*3|3rd\s*floor|third\s*floor)\s+only\b/,
+      avoidRx: /\b(?:avoid|not|no|skip|except|never|anything\s+but|anything\s+except)\s+(?:on\s+)?(?:the\s+)?(?:floor\s*3|3rd\s*floor|third\s*floor)\b/,
+      mustRx: /\b(?:must|only|strictly|required)\b[^.,;]{0,20}\b(?:floor\s*3|3rd\s*floor|third\s*floor)\b|\b(?:floor\s*3|3rd\s*floor|third\s*floor)\s+only\b/,
     },
     {
       num: 4,
       rx: /\b(floor\s*4|4th\s*floor|fourth\s*floor|top\s*floor)\b/,
-      avoidRx: /\b(?:avoid|not|no|skip|except)\s+(?:the\s+)?(?:floor\s*4|4th\s*floor|fourth\s*floor|top\s*floor)\b/,
-      mustRx: /\b(?:must|only|strictly)\b[^.,;]{0,20}\b(?:floor\s*4|4th\s*floor|fourth\s*floor|top\s*floor)\b|\b(?:floor\s*4|4th\s*floor|fourth\s*floor|top\s*floor)\s+only\b/,
+      avoidRx: /\b(?:avoid|not|no|skip|except|never|anything\s+but|anything\s+except)\s+(?:on\s+)?(?:the\s+)?(?:floor\s*4|4th\s*floor|fourth\s*floor|top\s*floor)\b/,
+      mustRx: /\b(?:must|only|strictly|required)\b[^.,;]{0,20}\b(?:floor\s*4|4th\s*floor|fourth\s*floor|top\s*floor)\b|\b(?:floor\s*4|4th\s*floor|fourth\s*floor|top\s*floor)\s+only\b/,
     },
   ];
   for (const fp of floorPatterns) {
     if (fp.rx.test(lower)) {
       if (fp.avoidRx.test(lower)) {
-        avoidFloors.push(fp.num);
+        applyExclude(fp.num);
       } else if (fp.mustRx.test(lower)) {
         mandatoryFloor = fp.num;
-      } else {
+      } else if (
+        // Do not downgrade an already detected bound constraint to preferredFloor
+        minFloor !== fp.num &&
+        maxFloor !== fp.num &&
+        !(minFloor !== null && fp.num < minFloor) &&
+        !(maxFloor !== null && fp.num > maxFloor)
+      ) {
         preferredFloors.push(fp.num);
       }
       notes.push(`Floor ${fp.num} mentioned`);
     }
   }
 
-  // High / low floor preferences
+  // Handle "no top floor" / "avoid top floor" explicitly even if matched in other clauses
+  if (/\b(?:no|not|avoid|skip|never)\s+(?:the\s+)?top\s+floor\b/.test(lower)) {
+    applyExclude(4);
+  }
+
+  // High / low floor preferences (soft when no bound was stated)
   const preferHighFloor = /\b(high floor|higher floor|upper floor|top floor|quiet upper)\b/.test(lower);
   const preferLowFloor =
     !preferHighFloor && /\b(low floor|lower floor|bottom floor|ground level)\b/.test(lower);
@@ -342,8 +520,8 @@ export function parseBookingCommentDeterministic(
   if (preferHighFloor) notes.push('Prefers higher floor');
   if (preferLowFloor) notes.push('Prefers lower floor');
 
-  // Quiet preference
-  const preferQuiet = /\b(quiet|light sleeper|silent|no noise|peaceful|away from noise|soundproof|early bed)\b/.test(lower);
+  // Quiet preference (also preserve soft preference alongside any explicit minFloor!)
+  const preferQuiet = /\b(quiet|light sleeper|silent|no noise|peaceful|away from noise|street noise|soundproof|early bed)\b/.test(lower);
   if (preferQuiet) notes.push('Prefers quiet room');
 
   // Elevator proximity
@@ -415,13 +593,24 @@ export function parseBookingCommentDeterministic(
     }
   }
 
+  const uniqueExcluded = [...new Set(excludedFloors)].sort((a, b) => a - b);
+  const uniqueAvoid = [...new Set([...avoidFloors, ...uniqueExcluded])].sort((a, b) => a - b);
+  const normalizedMinFloor = minFloor;
+  const normalizedMaxFloor = maxFloor;
+  const normalizedRequiredFloor = mandatoryFloor;
+
   return {
     rawComment: text,
     source: 'deterministic',
     stepFreeRequired,
-    mandatoryFloor,
+    mandatoryFloor: normalizedRequiredFloor,
+    minFloor: normalizedMinFloor,
+    maxFloor: normalizedMaxFloor,
+    requiredFloor: normalizedRequiredFloor,
+    allowedFloors,
+    excludedFloors: uniqueExcluded,
     preferredFloors: [...new Set(preferredFloors)],
-    avoidFloors: [...new Set(avoidFloors)],
+    avoidFloors: uniqueAvoid,
     mandatoryMinRoomType,
     preferQuiet,
     preferHighFloor,
@@ -431,9 +620,90 @@ export function parseBookingCommentDeterministic(
     preferExactRoom,
     avoidRooms: [...new Set(avoidRooms)],
     adjacentGroupKey,
-    notes,
+    notes: [...new Set(notes)],
     unsupportedRequests,
-    confidence: 0.78,
+    confidence: 0.85,
+  };
+}
+
+/**
+ * Conservatively merges two ParsedBookingRequirements so mandatory constraints
+ * (step-free, minFloor, maxFloor, requiredFloor, allowedFloors, excludedFloors,
+ * room size upgrades, avoided rooms) are NEVER lost across Gemini calls,
+ * booking.changed events, or stale hourly booking refreshes.
+ */
+export function mergeBookingRequirements(
+  base: ParsedBookingRequirements,
+  incoming: ParsedBookingRequirements
+): ParsedBookingRequirements {
+  const rank: Record<string, number> = { single: 1, double: 2, family: 3 };
+  const baseMinType = base.mandatoryMinRoomType;
+  const incMinType = incoming.mandatoryMinRoomType;
+  const mandatoryMinRoomType =
+    (rank[incMinType ?? ''] ?? 0) >= (rank[baseMinType ?? ''] ?? 0)
+      ? incMinType ?? baseMinType
+      : baseMinType;
+
+  const minFloor =
+    base.minFloor !== null && incoming.minFloor !== null
+      ? Math.max(base.minFloor, incoming.minFloor)
+      : incoming.minFloor ?? base.minFloor;
+
+  const maxFloor =
+    base.maxFloor !== null && incoming.maxFloor !== null
+      ? Math.min(base.maxFloor, incoming.maxFloor)
+      : incoming.maxFloor ?? base.maxFloor;
+
+  const requiredFloor =
+    incoming.requiredFloor ??
+    incoming.mandatoryFloor ??
+    base.requiredFloor ??
+    base.mandatoryFloor ??
+    null;
+
+  let allowedFloors: number[] | null = null;
+  if (base.allowedFloors && base.allowedFloors.length > 0 && incoming.allowedFloors && incoming.allowedFloors.length > 0) {
+    const setInc = new Set(incoming.allowedFloors);
+    allowedFloors = base.allowedFloors.filter((f) => setInc.has(f));
+  } else {
+    allowedFloors = incoming.allowedFloors ?? base.allowedFloors ?? null;
+  }
+
+  const excludedFloors = [
+    ...new Set([...(base.excludedFloors ?? []), ...(incoming.excludedFloors ?? [])]),
+  ].sort((a, b) => a - b);
+
+  const avoidFloors = [
+    ...new Set([...(base.avoidFloors ?? []), ...(incoming.avoidFloors ?? []), ...excludedFloors]),
+  ].sort((a, b) => a - b);
+
+  return {
+    ...incoming,
+    rawComment: incoming.rawComment || base.rawComment,
+    source: incoming.source === 'gemini' || base.source === 'gemini' ? 'gemini' : incoming.source,
+    stepFreeRequired: Boolean(base.stepFreeRequired || incoming.stepFreeRequired),
+    mandatoryFloor: requiredFloor,
+    requiredFloor,
+    minFloor,
+    maxFloor,
+    allowedFloors,
+    excludedFloors,
+    avoidFloors,
+    preferredFloors: [...new Set([...(base.preferredFloors ?? []), ...(incoming.preferredFloors ?? [])])],
+    mandatoryMinRoomType,
+    preferQuiet: Boolean(base.preferQuiet || incoming.preferQuiet),
+    preferHighFloor: Boolean(base.preferHighFloor || incoming.preferHighFloor),
+    preferLowFloor: Boolean(base.preferLowFloor || incoming.preferLowFloor),
+    preferNearElevator: Boolean(base.preferNearElevator || incoming.preferNearElevator),
+    preferAwayFromElevator: Boolean(base.preferAwayFromElevator || incoming.preferAwayFromElevator),
+    preferExactRoom: incoming.preferExactRoom ?? base.preferExactRoom,
+    avoidRooms: [...new Set([...(base.avoidRooms ?? []), ...(incoming.avoidRooms ?? [])])],
+    adjacentGroupKey: incoming.adjacentGroupKey ?? base.adjacentGroupKey,
+    notes: [...new Set([...(incoming.notes ?? []), ...(base.notes ?? [])])].slice(0, 10),
+    unsupportedRequests: [
+      ...new Set([...(base.unsupportedRequests ?? []), ...(incoming.unsupportedRequests ?? [])]),
+    ],
+    confidence: Math.max(base.confidence ?? 0, incoming.confidence ?? 0),
   };
 }
 

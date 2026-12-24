@@ -23,6 +23,7 @@ import {
 import {
   classifyMessageDeterministic,
   evaluateRoomSuitability,
+  mergeBookingRequirements,
   parseBookingCommentDeterministic,
 } from './rules.ts';
 import { diffHotelMinutes } from './time.ts';
@@ -65,13 +66,24 @@ function bookingHasActionableConstraint(booking: BookingState): boolean {
   const det = booking.comment.trim()
     ? parseBookingCommentDeterministic(booking.comment, booking.requestedType)
     : null;
+  const r = booking.requirements;
   return Boolean(
-    booking.requirements.stepFreeRequired ||
-      booking.requirements.mandatoryFloor !== null ||
-      booking.requirements.mandatoryMinRoomType !== null ||
-      booking.requirements.avoidRooms.length > 0 ||
+    r.stepFreeRequired ||
+      r.mandatoryFloor !== null ||
+      r.requiredFloor !== null ||
+      r.minFloor !== null ||
+      r.maxFloor !== null ||
+      (r.allowedFloors && r.allowedFloors.length > 0) ||
+      (r.excludedFloors?.length ?? 0) > 0 ||
+      r.mandatoryMinRoomType !== null ||
+      r.avoidRooms.length > 0 ||
       det?.stepFreeRequired ||
       det?.mandatoryFloor !== null ||
+      det?.requiredFloor !== null ||
+      det?.minFloor !== null ||
+      det?.maxFloor !== null ||
+      (det?.allowedFloors && det.allowedFloors.length > 0) ||
+      (det?.excludedFloors?.length ?? 0) > 0 ||
       det?.mandatoryMinRoomType !== null ||
       (det?.avoidRooms.length ?? 0) > 0
   );
@@ -80,19 +92,7 @@ function bookingHasActionableConstraint(booking: BookingState): boolean {
 function getEffectiveRequirements(booking: BookingState) {
   if (!booking.comment.trim()) return booking.requirements;
   const det = parseBookingCommentDeterministic(booking.comment, booking.requestedType);
-  const sizeRank: Record<string, number> = { single: 1, double: 2, family: 3 };
-  const mergedMinType =
-    (sizeRank[booking.requirements.mandatoryMinRoomType ?? ''] ?? 0) >=
-    (sizeRank[det.mandatoryMinRoomType ?? ''] ?? 0)
-      ? booking.requirements.mandatoryMinRoomType
-      : det.mandatoryMinRoomType;
-  return {
-    ...booking.requirements,
-    stepFreeRequired: booking.requirements.stepFreeRequired || det.stepFreeRequired,
-    mandatoryFloor: booking.requirements.mandatoryFloor ?? det.mandatoryFloor,
-    mandatoryMinRoomType: mergedMinType,
-    avoidRooms: [...new Set([...booking.requirements.avoidRooms, ...det.avoidRooms])],
-  };
+  return mergeBookingRequirements(det, booking.requirements);
 }
 
 function computeCategoryStatus(params: {

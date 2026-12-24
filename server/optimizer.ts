@@ -21,7 +21,8 @@ export interface AllocationRecommendation {
 export function computeOptimalAssignments(
   waitingBookings: BookingState[],
   rooms: RoomState[],
-  hotelTime: string | null
+  hotelTime: string | null,
+  reservedRoomIds?: Set<string>
 ): AllocationRecommendation[] {
   const candidates = waitingBookings.filter(
     (b) => b.status === 'arrived' && !b.assignedRoom
@@ -36,7 +37,8 @@ export function computeOptimalAssignments(
       !r.repairing &&
       !r.outOfOrder &&
       !r.noticeRestricted &&
-      !r.needsRepair
+      !r.needsRepair &&
+      !(reservedRoomIds?.has(r.room))
   );
   if (availableRooms.length === 0) return [];
 
@@ -64,26 +66,68 @@ export function computeOptimalAssignments(
     optionsByBooking.set(booking.bookingId, opts);
   }
 
-  // Sort guests: urgency (deadline) first, then fewest options (MRV), then largest required size, then step-free
+  // Compute room scarcity: how many waiting guests depend on each room
+  const roomContention = new Map<string, number>();
+  for (const [, opts] of optionsByBooking) {
+    const weight = opts.length <= 2 ? 3 : opts.length <= 4 ? 2 : 1;
+    for (const opt of opts) {
+      roomContention.set(opt.room.room, (roomContention.get(opt.room.room) ?? 0) + weight);
+    }
+  }
+
+  // Sort guests: MRV with <=1 choice or imminent deadline (<=10m) first,
+  // then deadline urgency, then fewest options (MRV), then step-free/floor constraints, then size rank.
   const ordered = [...candidates].sort((a, b) => {
+    const optsA = optionsByBooking.get(a.bookingId)?.length ?? 0;
+    const optsB = optionsByBooking.get(b.bookingId)?.length ?? 0;
     const remA = diffHotelMinutes(hotelTime, a.waitDeadline) ?? 999;
     const remB = diffHotelMinutes(hotelTime, b.waitDeadline) ?? 999;
+
     const urgentBucketA = remA <= 10 ? 0 : 1;
     const urgentBucketB = remB <= 10 ? 0 : 1;
     if (urgentBucketA !== urgentBucketB) return urgentBucketA - urgentBucketB;
 
+    // Preserve rooms for strictly constrained guests (MRV=1) before flexible guests
+    const tightA = optsA === 1 ? 0 : 1;
+    const tightB = optsB === 1 ? 0 : 1;
+    if (tightA !== tightB) return tightA - tightB;
+
+    if (optsA !== optsB && (optsA <= 3 || optsB <= 3)) {
+      return optsA - optsB;
+    }
+
     if (remA !== remB) return remA - remB;
 
-    const optsA = optionsByBooking.get(a.bookingId)?.length ?? 0;
-    const optsB = optionsByBooking.get(b.bookingId)?.length ?? 0;
     if (optsA !== optsB) return optsA - optsB;
 
-    if (a.requirements.stepFreeRequired !== b.requirements.stepFreeRequired) {
-      return a.requirements.stepFreeRequired ? -1 : 1;
+    const hasFloorConstraintA =
+      a.requirements.stepFreeRequired ||
+      a.requirements.minFloor !== null ||
+      a.requirements.maxFloor !== null ||
+      (a.requirements.requiredFloor ?? a.requirements.mandatoryFloor) !== null;
+    const hasFloorConstraintB =
+      b.requirements.stepFreeRequired ||
+      b.requirements.minFloor !== null ||
+      b.requirements.maxFloor !== null ||
+      (b.requirements.requiredFloor ?? b.requirements.mandatoryFloor) !== null;
+    if (hasFloorConstraintA !== hasFloorConstraintB) {
+      return hasFloorConstraintA ? -1 : 1;
     }
 
     return requiredSizeRank(b) - requiredSizeRank(a);
   });
+
+  // Apply mild dynamic scarcity adjustment so flexible guests leave scarce rooms (e.g. high-floor or low-floor) free
+  for (const booking of ordered) {
+    const opts = optionsByBooking.get(booking.bookingId) ?? [];
+    if (opts.length > 2) {
+      for (const opt of opts) {
+        const contention = roomContention.get(opt.room.room) ?? 0;
+        opt.score -= Math.min(8, contention);
+      }
+      opts.sort((a, b) => b.score - a.score || a.room.room.localeCompare(b.room.room));
+    }
+  }
 
   // Backtracking solver (bounded for instant performance even on 20 simultaneous arrivals)
   const usedRooms = new Set<string>();
@@ -91,11 +135,11 @@ export function computeOptimalAssignments(
   let bestScore = -Infinity;
   let bestAssignment = new Map<string, { room: RoomState; score: number; upgradePenalty: number; notes: string[] }>();
   let nodesVisited = 0;
-  const maxNodes = 8000;
+  const maxNodes = 25000;
 
   const current = new Map<string, { room: RoomState; score: number; upgradePenalty: number; notes: string[] }>();
 
-  // Assign priority weights so earlier-deadline guests count more heavily when choosing who gets a room
+  // Assign priority weights so earlier-deadline / more-constrained guests win ties
   const priorityWeight = (idx: number): number => (ordered.length - idx) * 1000;
 
   function dfs(index: number, assignedCount: number, totalScore: number) {
@@ -134,8 +178,7 @@ export function computeOptimalAssignments(
       );
       current.delete(booking.bookingId);
       usedRooms.delete(opt.room.room);
-      // For huge option sets on non-constrained guests, top 4 candidates preserve optimality while keeping search snappy
-      if (opts.length > 6 && nodesVisited > 1500) break;
+      if (opts.length > 8 && nodesVisited > 8000) break;
     }
 
     // Allow skipping this guest (e.g., no rooms left or needed to maximize total served)
@@ -153,6 +196,12 @@ export function computeOptimalAssignments(
     const rationaleParts: string[] = [];
     if (booking.requirements.stepFreeRequired) {
       rationaleParts.push('Step-free Floor 1 match');
+    }
+    if (booking.requirements.minFloor !== null) {
+      rationaleParts.push(`Floor >= ${booking.requirements.minFloor}`);
+    }
+    if (booking.requirements.maxFloor !== null) {
+      rationaleParts.push(`Floor <= ${booking.requirements.maxFloor}`);
     }
     if (match.upgradePenalty === 0) {
       rationaleParts.push(`Exact ${match.room.type}`);
@@ -191,7 +240,8 @@ export function prioritizeHousekeepingQueue(
   queue: HousekeepingJob[],
   rooms: RoomState[],
   bookings: BookingState[],
-  hotelTime: string | null
+  hotelTime: string | null,
+  noticeCleanRooms?: Map<string, string | undefined>
 ): HousekeepingJob[] {
   const roomMap = new Map(rooms.map((r) => [r.room, r]));
 
@@ -205,6 +255,14 @@ export function prioritizeHousekeepingQueue(
 
     let score = 0;
     const reasons: string[] = [];
+
+    // Highest priority: rooms required by an active operational notice
+    if (noticeCleanRooms?.has(job.room)) {
+      const nDeadline = noticeCleanRooms.get(job.room);
+      const nRem = nDeadline ? diffHotelMinutes(hotelTime, nDeadline) : null;
+      score += 2000 + (nRem !== null ? Math.max(0, 300 - Math.max(0, nRem)) : 100);
+      reasons.push(nDeadline ? `Notice deadline ${nDeadline}` : 'Required by active notice');
+    }
 
     const remainingMins = diffHotelMinutes(hotelTime, job.deadline);
     if (remainingMins !== null) {
@@ -222,13 +280,19 @@ export function prioritizeHousekeepingQueue(
       }
     }
 
-    // Demand from waiting guests right now
-    const neededByWaiting = waiting.some(
+    // Demand from waiting guests right now (boost harder if guest has NO clean alternative!)
+    const waitingMatches = waiting.filter(
       (b) => evaluateRoomSuitability(b, room, { allowDirtyForPlanning: true }).suitable
     );
-    if (neededByWaiting) {
-      score += 500;
-      reasons.push('Needed by waiting arrival');
+    if (waitingMatches.length > 0) {
+      const urgentWait = waitingMatches.some((b) => {
+        const hasCleanAlt = rooms.some(
+          (cand) => cand.room !== room.room && evaluateRoomSuitability(b, cand).suitable
+        );
+        return !hasCleanAlt;
+      });
+      score += urgentWait ? 850 : 500;
+      reasons.push(urgentWait ? 'Only match for waiting arrival' : 'Needed by waiting arrival');
     }
 
     // Demand from upcoming confirmed bookings
@@ -250,8 +314,8 @@ export function prioritizeHousekeepingQueue(
       reasons.push('Family room stock');
     }
 
-    // Prefer ready-to-clean rooms over restricted/out-of-order rooms
-    if (room.noticeRestricted) {
+    // Only deprioritize restricted rooms if they are NOT needed for an active notice clean!
+    if (room.noticeRestricted && !noticeCleanRooms?.has(job.room)) {
       score -= 120;
     }
 
@@ -270,15 +334,19 @@ export function prioritizeHousekeepingQueue(
 }
 
 /**
- * Prioritizes maintenance jobs for the single repair technician (2h dispatch deadline).
+ * Prioritizes maintenance jobs for the single repair technician (notice obligations first, then urgent, then earliest 2h deadline).
  */
 export function prioritizeMaintenanceQueue(
   queue: MaintenanceJob[],
-  hotelTime: string | null
+  hotelTime: string | null,
+  noticeRepairRooms?: Set<string>
 ): MaintenanceJob[] {
   return [...queue].sort((a, b) => {
     const order = { in_progress: 0, queued: 1, done: 2 };
     if (order[a.status] !== order[b.status]) return order[a.status] - order[b.status];
+    const aNotice = noticeRepairRooms?.has(a.room) ? 0 : 1;
+    const bNotice = noticeRepairRooms?.has(b.room) ? 0 : 1;
+    if (aNotice !== bNotice) return aNotice - bNotice;
     if (a.urgent !== b.urgent) return a.urgent ? -1 : 1;
     const remA = diffHotelMinutes(hotelTime, a.deadline) ?? 999;
     const remB = diffHotelMinutes(hotelTime, b.deadline) ?? 999;
