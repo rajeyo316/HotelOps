@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import fs from 'fs';
+import { createServer } from 'node:http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { HotelOpsEngine } from './server/engine.ts';
@@ -10,7 +11,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const isProduction = process.env.NODE_ENV === 'production';
+const HOST = process.env.HOST?.trim() || (process.env.APP_URL || process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1');
+const isProduction = process.argv.includes('--production') || process.env.NODE_ENV === 'production';
 
 // Single shared autonomous engine instance — runs independently of browser sessions
 const engine = new HotelOpsEngine({
@@ -32,7 +34,11 @@ engine.on('snapshot', (snapshot) => {
 });
 
 async function startServer() {
+  if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+    throw new Error('PORT must be an integer between 1 and 65535.');
+  }
   const app = express();
+  const server = createServer(app);
   app.use(express.json({ limit: '512kb' }));
 
   // Basic security headers for dashboard responses
@@ -241,13 +247,18 @@ async function startServer() {
   });
 
   // --- Vite Middleware (Dev) or Static Assets (Prod) ---
+  let closeVite: (() => Promise<void>) | undefined;
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: { server },
+        ws: process.env.DISABLE_HMR === 'true' ? false : { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
+    closeVite = () => vite.close();
   } else {
     const distDir = path.resolve(__dirname, fs.existsSync(path.resolve(__dirname, 'index.html')) ? '.' : 'dist');
     app.use(express.static(distDir));
@@ -256,13 +267,23 @@ async function startServer() {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`HotelOps server listening on http://localhost:${PORT}`);
-    // Initialize in safe read-only mode on launch (never auto-starts mutations)
-    void engine.initializeReadOnly();
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(PORT, HOST, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+  } catch (error) {
+    await closeVite?.();
+    throw error;
+  }
+  const displayHost = HOST === '0.0.0.0' || HOST === '127.0.0.1' ? 'localhost' : HOST;
+  console.log(`HotelOps ${isProduction ? 'production' : 'development'} server listening on http://${displayHost}:${PORT}`);
+  void engine.initializeReadOnly();
 
-  const handleShutdown = () => {
+  const handleShutdown = async () => {
     engine.shutdown();
     for (const res of sseClients) {
       try {
@@ -271,15 +292,31 @@ async function startServer() {
         // ignore
       }
     }
-    server.close(() => process.exit(0));
+    const httpClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+    await Promise.all([httpClosed, closeVite?.()]);
   };
 
-  process.on('SIGINT', handleShutdown);
-  process.on('SIGTERM', handleShutdown);
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void handleShutdown().catch(reportServerError);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 function asTrimmedString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : typeof value === 'number' ? String(value) : '';
 }
 
-void startServer();
+function reportServerError(error: unknown): void {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  const message = code === 'EADDRINUSE'
+    ? `Port ${PORT} is already in use. Set PORT in .env or stop the other server.`
+    : error instanceof Error ? error.message : String(error);
+  console.error(`HotelOps: ${message}`);
+  process.exitCode = 1;
+}
+
+void startServer().catch(reportServerError);

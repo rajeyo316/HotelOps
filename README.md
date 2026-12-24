@@ -41,7 +41,7 @@ It connects exclusively to the real API (`https://ai-interview.azzurrohotels.com
 ## Beginner-Friendly Windows Setup Instructions
 
 ### Prerequisites
-1. Install **Node.js 22 LTS or newer** from [https://nodejs.org](https://nodejs.org).
+1. Install **Node.js 22.12 or newer** with npm from [nodejs.org](https://nodejs.org).
 2. Confirm installation in **PowerShell** or **Command Prompt**:
    ```powershell
    node -v
@@ -66,7 +66,7 @@ It connects exclusively to the real API (`https://ai-interview.azzurrohotels.com
    HOTEL_API_KEY=your_azzurro_api_key_here
    GEMINI_API_KEY=your_gemini_api_key_here
    ```
-   > **Note:** `GEMINI_API_KEY` is optional for basic operations — if omitted, HotelOps falls back cleanly to deterministic parsing and reply generation. `HOTEL_API_KEY` is required to connect to the live hotel API.
+   > `HOTEL_API_KEY` enables live hotel data and operations. With no key, the dashboard opens in read-only mode for local inspection. `GEMINI_API_KEY` is optional and enables Gemini analysis. Keep both keys server-side in `.env`.
 
 5. Run the automated test suite (uses isolated fixtures only, never touches the live API):
    ```powershell
@@ -84,10 +84,23 @@ It connects exclusively to the real API (`https://ai-interview.azzurrohotels.com
 ```powershell
 npm run dev
 ```
-Open **http://localhost:3000** in your browser.
+Open [http://localhost:3000](http://localhost:3000). This one command runs the React dashboard, API, event stream, and Vite hot reload on the same port.
+
+- Leave the PowerShell window running. Press `Ctrl+C` there to stop the application.
+- If port 3000 is busy, set `PORT=3001` in `.env`, restart, and open [http://localhost:3001](http://localhost:3001).
+- Local runs bind to loopback by default. `HOST` can override the bind address. Hosted AI Studio and Cloud Run can use their injected `APP_URL` or `K_SERVICE` and platform `PORT`.
 - On launch, HotelOps connects in **read-only mode** so you can verify connectivity, `hotel_time`, and room state safely before starting.
 - When you start a practice or final run on the official assessment site, click **Start automation** in the top bar.
 - The backend engine runs independently of the browser tab — refreshing or closing the tab will not interrupt automation as long as the PowerShell window stays running.
+
+To serve the production build locally on the same default URL:
+
+```powershell
+npm run build
+npm start
+```
+
+Stop the development server before using the production server on the same port.
 
 ### Running Headless via CLI (No Browser Required)
 Read-only readiness check:
