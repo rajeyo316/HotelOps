@@ -6,15 +6,17 @@ It connects exclusively to the real API (`https://ai-interview.azzurrohotels.com
 
 ## Resume development in Codex
 
-Open [rajeyo316/HotelOps](https://github.com/rajeyo316/HotelOps) in Codex and select the branch `codex/windows-dashboard` from [PR #1](https://github.com/rajeyo316/HotelOps/pull/1). For a new local checkout, run:
+Open [rajeyo316/HotelOps](https://github.com/rajeyo316/HotelOps) in Codex on `main`. The development checkpoints are recorded in [PR #1](https://github.com/rajeyo316/HotelOps/pull/1). For a new local checkout, run:
 
 ```powershell
-git clone --branch codex/windows-dashboard https://github.com/rajeyo316/HotelOps.git
+git clone --branch main https://github.com/rajeyo316/HotelOps.git
 cd HotelOps
 npm install
 ```
 
 Read [AGENTS.md](AGENTS.md), [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for the assessment rules and hotel API contract, [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for the checkpoint and outstanding work, and [EVALS.md](EVALS.md) for the official practice scores and local verification. Keep secrets in the local server environment or AI Studio Secrets. For local setup, copy `.env.example` to an ignored `.env` if one does not already exist.
+
+In an existing clean checkout, run `git fetch origin` and `git switch main`, then `git pull --ff-only origin main` to resume from the same published source and history.
 
 ---
 

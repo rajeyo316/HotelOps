@@ -1,6 +1,6 @@
 # HotelOps project context
 
-Rajeyo Haldar's HotelOps operates the Azzurro Hotels assessment hotel through its documented REST API. Continue from `codex/windows-dashboard` in [rajeyo316/HotelOps](https://github.com/rajeyo316/HotelOps). The pre-development baseline on `main` is `e7ee9ea48b57a7a44d70066496c07af5f0d95587`. The branch is tracked by [PR #1](https://github.com/rajeyo316/HotelOps/pull/1).
+Rajeyo Haldar's HotelOps operates the Azzurro Hotels assessment hotel through its documented REST API. Continue from `main` in [rajeyo316/HotelOps](https://github.com/rajeyo316/HotelOps). The pre-development baseline is `e7ee9ea48b57a7a44d70066496c07af5f0d95587`. The subsequent `codex/windows-dashboard` checkpoints are recorded in [PR #1](https://github.com/rajeyo316/HotelOps/pull/1).
 
 Express and the CLI use the same operations engine and rate-limited API client. React consumes snapshots and server-sent events. Shared rules cover room capacity, availability, mandatory booking constraints, deadlines, message classifications, and escalation. Gemini runs on the server with deterministic fallbacks. The notice scheduler retains obligations and verifies room conditions as the engine observes new state.
 

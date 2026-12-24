@@ -1,6 +1,6 @@
 # HotelOps contributor instructions
 
-Continue from the existing implementation. Fetch `origin` and check out `codex/windows-dashboard` while [PR #1](https://github.com/rajeyo316/HotelOps/pull/1) is open. Read PROJECT_CONTEXT.md, DEVELOPMENT_STATUS.md, and EVALS.md before changing operational logic.
+Continue from the existing implementation. Fetch `origin`, start from the published `main` branch, and create a feature branch for new work. [PR #1](https://github.com/rajeyo316/HotelOps/pull/1) records the Windows dashboard and assessment handoff checkpoints. Read PROJECT_CONTEXT.md, DEVELOPMENT_STATUS.md, and EVALS.md before changing operational logic.
 
 - Use the shared API client and hotel clock. Validate room suitability and verify occupancy from the rooms endpoint after assignments.
 - Preserve the dashboard and the existing read-only startup. Perform live writes only during an explicitly authorized practice session. Never start the final assessment automatically.

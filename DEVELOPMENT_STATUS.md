@@ -1,12 +1,12 @@
 # Development status
 
-The Windows development checkpoint is on `codex/windows-dashboard` in [PR #1](https://github.com/rajeyo316/HotelOps/pull/1). The branch includes the previous evaluation work and is the starting point for another Codex or AI Studio session until merged.
+The published starting point for Codex and AI Studio is `main`. The Windows dashboard and evaluation checkpoints were developed on `codex/windows-dashboard` and tracked in [PR #1](https://github.com/rajeyo316/HotelOps/pull/1). Publishing to the default branch keeps the complete development history visible in the repository's default view.
 
 `npm run dev` serves React, Express, SSE, and Vite hot reload at [http://localhost:3000](http://localhost:3000). `npm start` explicitly serves compiled assets. Windows checks verified both launch modes started in read-only mode, the expected HTML was served, TypeScript passed, and both production bundles built. The dashboard's eight sections rendered and navigated in the browser.
 
 The regression cycle passed 37/37 tests, 27/27 operation evaluations and 2/2 dashboard smoke tests. The browser connected to Vite hot reload on port 3000, and the production dashboard rendered and navigated at port 3100 during verification. The smoke suite verified the application served JavaScript, loaded hotel data, and delivered a second SSE snapshot after Sync in both launch modes. The fixture recorded zero hotel mutations.
 
-To resume, check out `codex/windows-dashboard`, run `npm install`, `npm run build` and `npm run test:dashboard`, then start with `npm run dev`. The remaining external verification is a real hotel connection and an authorized practice session.
+To resume, check out the latest `main`, run `npm install`, `npm run build` and `npm run test:dashboard`, then start with `npm run dev`. The remaining external verification is a real hotel connection and an authorized practice session.
 
 The handoff records both official practice scorecards and known failures in EVALS.md and the supplied assessment and API contract in PROJECT_CONTEXT.md. The committed environment template leaves both credentials blank and specifies a 1,000 ms poll interval and a four-request-per-second budget. Configure fresh keys separately in the local server's ignored `.env` or the hosted server's secrets store. No official assessment session is required to build or test the checkout.
 
